@@ -1,0 +1,656 @@
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Any
+
+import httpx
+
+from app.config import get_runtime_config
+
+DEFAULT_ABLITERATION_MODELS: list[dict[str, Any]] = [
+    {
+        "id": "arlen-1",
+        "name": "arlen-1 (Flagship Unrestricted)",
+        "provider": "abliteration",
+        "context_length": 1048576,
+        "features": ["tools", "json_mode", "web_search", "reasoning"],
+    },
+    {
+        "id": "abliterated-model-large-v2",
+        "name": "Abliterated Large v2",
+        "provider": "abliteration",
+        "context_length": 1000000,
+        "features": ["tools", "json_mode", "web_search", "reasoning"],
+    },
+    {
+        "id": "abliterated-model-large",
+        "name": "Abliterated Large",
+        "provider": "abliteration",
+        "context_length": 1000000,
+        "features": ["tools", "json_mode", "web_search", "reasoning"],
+    },
+    {
+        "id": "abliterated-model-large-flash-v2",
+        "name": "Abliterated Large Flash v2 (Fast)",
+        "provider": "abliteration",
+        "context_length": 1048576,
+        "features": ["tools", "json_mode", "web_search", "reasoning"],
+    },
+    {
+        "id": "abliterated-model-large-flash",
+        "name": "Abliterated Large Flash",
+        "provider": "abliteration",
+        "context_length": 1048576,
+        "features": ["tools", "json_mode", "web_search", "reasoning"],
+    },
+    {
+        "id": "abliterated-model",
+        "name": "Abliterated Model",
+        "provider": "abliteration",
+        "context_length": 262144,
+        "features": ["tools", "json_mode", "web_search", "reasoning"],
+    },
+]
+
+GEMINI_MODELS: list[dict[str, Any]] = [
+    {
+        "id": "gemini-helium",
+        "name": "Gemini Helium (Fast Default)",
+        "provider": "gemini",
+        "context_length": 1048576,
+        "features": ["interactions", "general", "coding"],
+    },
+    {
+        "id": "gemini-4-neon",
+        "name": "Gemini 4 Neon (Frontier Fast)",
+        "provider": "gemini",
+        "context_length": 1048576,
+        "features": ["interactions", "reasoning", "coding"],
+    },
+    {
+        "id": "gemini-4-carbon",
+        "name": "Gemini 4 Carbon (Deepest Reasoning)",
+        "provider": "gemini",
+        "context_length": 1048576,
+        "features": ["interactions", "deep_reasoning", "coding"],
+    },
+    {
+        "id": "gemini-3.5-flash-lite",
+        "name": "Gemini 3.5 Flash-Lite (Ultra-Fast)",
+        "provider": "gemini",
+        "context_length": 1048576,
+        "features": ["interactions", "high_throughput"],
+    },
+]
+
+OPENROUTER_MODELS: list[dict[str, Any]] = [
+    {
+        "id": "openrouter/free",
+        "name": "OpenRouter Auto Free Router",
+        "provider": "openrouter",
+        "context_length": 128000,
+        "features": ["free", "auto"],
+    },
+    {
+        "id": "openai/gpt-4o-mini",
+        "name": "GPT-4o Mini (via OpenRouter)",
+        "provider": "openrouter",
+        "context_length": 128000,
+        "features": ["fast", "json_mode"],
+    },
+    {
+        "id": "qwen/qwen-2.5-coder-32b-instruct",
+        "name": "Qwen 2.5 Coder 32B (Coding)",
+        "provider": "openrouter",
+        "context_length": 32768,
+        "features": ["coding"],
+    },
+    {
+        "id": "deepseek/deepseek-chat-v3-0324",
+        "name": "DeepSeek Chat v3 (via OpenRouter)",
+        "provider": "openrouter",
+        "context_length": 128000,
+        "features": ["coding", "reasoning"],
+    },
+    {
+        "id": "anthropic/claude-sonnet-4",
+        "name": "Claude Sonnet 4 (via OpenRouter)",
+        "provider": "openrouter",
+        "context_length": 200000,
+        "features": ["coding", "writing"],
+    },
+]
+
+CLOUDFLARE_MODELS: list[dict[str, Any]] = [
+    {
+        "id": "@cf/meta/llama-3.1-8b-instruct",
+        "name": "Llama 3.1 8B Fast (Cloudflare Free Tier)",
+        "provider": "cloudflare",
+        "context_length": 32768,
+        "features": ["fast_triage", "free_tier"],
+    },
+    {
+        "id": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        "name": "Llama 3.3 70B FP8 Fast (Cloudflare)",
+        "provider": "cloudflare",
+        "context_length": 32768,
+        "features": ["fast_triage", "writing"],
+    },
+    {
+        "id": "@cf/qwen/qwen2.5-coder-32b-instruct",
+        "name": "Qwen 2.5 Coder 32B (Cloudflare)",
+        "provider": "cloudflare",
+        "context_length": 32768,
+        "features": ["coding"],
+    },
+]
+
+_cached_ab_models: list[dict[str, Any]] = list(DEFAULT_ABLITERATION_MODELS)
+_last_models_fetch: float = 0.0
+
+
+async def fetch_abliteration_models(force: bool = False) -> list[dict[str, Any]]:
+    global _cached_ab_models, _last_models_fetch
+    cfg = get_runtime_config()
+    if not cfg["abliteration_api_key"]:
+        return _cached_ab_models
+
+    if not force and (time.time() - _last_models_fetch) < 300 and _cached_ab_models:
+        return _cached_ab_models
+
+    url = f"{cfg['abliteration_base_url']}/models"
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(
+                url,
+                headers={
+                    "Authorization": f"Bearer {cfg['abliteration_api_key']}",
+                    "User-Agent": "EarnAgent/1.0",
+                },
+            )
+            resp.raise_for_status()
+            items = resp.json().get("data", [])
+            parsed: list[dict[str, Any]] = []
+            for m in items:
+                parsed.append(
+                    {
+                        "id": m.get("id", ""),
+                        "name": m.get("display_name") or m.get("name") or m.get("id", ""),
+                        "provider": "abliteration",
+                        "context_length": m.get("context_length", 0),
+                        "features": m.get("supported_features", []),
+                        "pricing": m.get("pricing", {}),
+                        "ready": bool(m.get("is_ready", True)),
+                    }
+                )
+            if parsed:
+                _cached_ab_models = parsed
+                _last_models_fetch = time.time()
+    except Exception:
+        pass
+    return _cached_ab_models
+
+
+async def list_all_models(force_refresh: bool = False) -> dict[str, Any]:
+    cfg = get_runtime_config()
+    ab_models = await fetch_abliteration_models(force=force_refresh)
+    return {
+        "abliteration": {
+            "configured": bool(cfg["abliteration_api_key"]),
+            "default_model": cfg["abliteration_model"],
+            "role": "Unrestricted & Deep Deliverables",
+            "models": ab_models,
+        },
+        "gemini": {
+            "configured": bool(cfg["gemini_api_key"] or cfg["gemini_api_key_backup"]),
+            "default_model": cfg["gemini_model"],
+            "role": "Standard Eval, Proposals & Clean Code (2-Key Failover)",
+            "models": GEMINI_MODELS,
+        },
+        "openrouter": {
+            "configured": bool(cfg["openrouter_api_key"]),
+            "default_model": cfg["openrouter_model"],
+            "role": "Multi-Model Coding & Specialist Fallback",
+            "models": OPENROUTER_MODELS,
+        },
+        "cloudflare": {
+            "configured": bool(cfg["cloudflare_account_id"] and cfg["cloudflare_api_token"]),
+            "default_model": cfg["cloudflare_ai_model"],
+            "role": "Ultra-Fast Free-Tier Triage & Screening",
+            "models": CLOUDFLARE_MODELS,
+        },
+        "freellmapi": {
+            "configured": bool(cfg["freellmapi_url"]),
+            "default_model": cfg["freellmapi_model"],
+            "role": "Local Zero-Cost Server (127.0.0.1:3001)",
+            "models": [
+                {
+                    "id": cfg["freellmapi_model"] or "default",
+                    "name": f"Local FreeLLMAPI ({cfg['freellmapi_model'] or 'default'})",
+                    "provider": "freellmapi",
+                    "context_length": 32768,
+                    "features": ["local", "zero_cost"],
+                }
+            ],
+        },
+    }
+
+
+async def _call_abliteration(
+    prompt: str,
+    system_instruction: str,
+    model: str,
+    reasoning_effort: str = "low",
+    temperature: float = 0.4,
+) -> str:
+    cfg = get_runtime_config()
+    api_key = cfg["abliteration_api_key"]
+    if not api_key:
+        raise RuntimeError("ABLITERATION_API_KEY is missing in .env")
+
+    messages: list[dict[str, str]] = []
+    if system_instruction:
+        messages.append({"role": "system", "content": system_instruction})
+    messages.append({"role": "user", "content": prompt})
+
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+    }
+    if reasoning_effort in {"low", "medium", "high"}:
+        body["reasoning_effort"] = reasoning_effort
+
+    async with httpx.AsyncClient(timeout=75.0) as client:
+        resp = await client.post(
+            cfg["abliteration_api_url"],
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "EarnAgent/1.0",
+            },
+            json=body,
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Abliteration API {resp.status_code}: {resp.text[:240]}")
+        data = resp.json()
+
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError("Abliteration API returned no choices")
+    return ((choices[0].get("message") or {}).get("content") or "").strip()
+
+
+def _extract_gemini_text(interaction: Any) -> str:
+    text = getattr(interaction, "output_text", None)
+    if text:
+        return str(text).strip()
+    steps = getattr(interaction, "steps", None) or []
+    parts: list[str] = []
+    for step in steps:
+        if getattr(step, "type", "") == "model_output":
+            for item in getattr(step, "content", None) or []:
+                if getattr(item, "type", "") == "text" and getattr(item, "text", None):
+                    parts.append(str(item.text))
+    if parts:
+        return "\n".join(parts).strip()
+    outputs = getattr(interaction, "outputs", None) or []
+    for out in outputs:
+        if getattr(out, "text", None):
+            parts.append(str(out.text))
+    return "\n".join(parts).strip()
+
+
+def _call_gemini_sync(prompt: str, system_instruction: str, model: str, api_key: str) -> str:
+    from google import genai
+
+    client = genai.Client(api_key=api_key)
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "input": prompt,
+    }
+    if system_instruction:
+        kwargs["system_instruction"] = system_instruction
+    interaction = client.interactions.create(**kwargs)
+    return _extract_gemini_text(interaction)
+
+
+async def _call_gemini_with_backup(prompt: str, system_instruction: str, model: str) -> str:
+    cfg = get_runtime_config()
+    keys = [k for k in [cfg["gemini_api_key"], cfg["gemini_api_key_backup"]] if k]
+    if not keys:
+        raise RuntimeError("No GEMINI_API_KEY configured in .env")
+    last_err: Exception | None = None
+    for key in keys:
+        try:
+            return await asyncio.to_thread(_call_gemini_sync, prompt, system_instruction, model, key)
+        except Exception as exc:
+            last_err = exc
+    raise RuntimeError(f"Gemini failed across {len(keys)} key(s): {last_err}")
+
+
+async def _call_openrouter(
+    prompt: str,
+    system_instruction: str,
+    model: str,
+    temperature: float = 0.4,
+) -> str:
+    cfg = get_runtime_config()
+    api_key = cfg["openrouter_api_key"]
+    if not api_key:
+        raise RuntimeError("OPENROUTER_API_KEY is missing in .env")
+
+    messages: list[dict[str, str]] = []
+    if system_instruction:
+        messages.append({"role": "system", "content": system_instruction})
+    messages.append({"role": "user", "content": prompt})
+
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        resp = await client.post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "HTTP-Referer": "http://127.0.0.1:8000",
+                "X-Title": "Earn AI Agent",
+            },
+            json={
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+            },
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"OpenRouter {resp.status_code}: {resp.text[:240]}")
+        data = resp.json()
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError("OpenRouter returned no choices")
+    return ((choices[0].get("message") or {}).get("content") or "").strip()
+
+
+async def _call_cloudflare(
+    prompt: str,
+    system_instruction: str,
+    model: str,
+) -> str:
+    cfg = get_runtime_config()
+    acc = cfg["cloudflare_account_id"]
+    tok = cfg["cloudflare_api_token"]
+    if not acc or not tok:
+        raise RuntimeError("CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN missing in .env")
+
+    messages: list[dict[str, str]] = []
+    if system_instruction:
+        messages.append({"role": "system", "content": system_instruction})
+    messages.append({"role": "user", "content": prompt})
+
+    url = f"https://api.cloudflare.com/client/v4/accounts/{acc}/ai/run/{model}"
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        resp = await client.post(
+            url,
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "Content-Type": "application/json",
+            },
+            json={"messages": messages},
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Cloudflare AI {resp.status_code}: {resp.text[:240]}")
+        data = resp.json()
+
+    res = data.get("result") or {}
+    if isinstance(res, dict):
+        if res.get("response"):
+            return str(res["response"]).strip()
+        choices = res.get("choices") or []
+        if choices:
+            return ((choices[0].get("message") or {}).get("content") or "").strip()
+    raise RuntimeError(f"Unexpected Cloudflare Workers AI payload: {str(data)[:200]}")
+
+
+async def _call_freellmapi(
+    prompt: str,
+    system_instruction: str,
+    model: str,
+    temperature: float = 0.4,
+) -> str:
+    cfg = get_runtime_config()
+    base = cfg["freellmapi_url"]
+    if not base:
+        raise RuntimeError("FREELLMAPI_URL not set")
+
+    messages: list[dict[str, str]] = []
+    if system_instruction:
+        messages.append({"role": "system", "content": system_instruction})
+    messages.append({"role": "user", "content": prompt})
+
+    headers = {"Content-Type": "application/json"}
+    if cfg["freellmapi_api_key"]:
+        headers["Authorization"] = f"Bearer {cfg['freellmapi_api_key']}"
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.post(
+            f"{base}/chat/completions",
+            headers=headers,
+            json={"model": model, "messages": messages, "temperature": temperature},
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"FreeLLMAPI {resp.status_code}: {resp.text[:220]}")
+        data = resp.json()
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError("FreeLLMAPI returned no choices")
+    return ((choices[0].get("message") or {}).get("content") or "").strip()
+
+
+def _build_route_plan(
+    task_mode: str,
+    provider_override: str,
+    model_override: str,
+    cfg: dict[str, Any],
+) -> list[tuple[str, str]]:
+    """Return ordered list of (provider, model) attempts."""
+    prov = (provider_override or "auto").lower().strip()
+
+    def default_for(p: str) -> str:
+        if p == "abliteration":
+            return cfg["abliteration_model"] or "arlen-1"
+        if p == "gemini":
+            return cfg["gemini_model"] or "gemini-helium"
+        if p == "openrouter":
+            return cfg["openrouter_model"] or "openrouter/free"
+        if p == "cloudflare":
+            return cfg["cloudflare_ai_model"] or "@cf/meta/llama-3.1-8b-instruct"
+        if p == "freellmapi":
+            return cfg["freellmapi_model"] or "default"
+        return cfg["abliteration_model"] or "arlen-1"
+
+    if prov != "auto":
+        plan = [(prov, model_override or default_for(prov))]
+        for fb in ["gemini", "abliteration", "cloudflare", "openrouter"]:
+            if fb != prov:
+                plan.append((fb, default_for(fb)))
+        return plan
+
+    mode = (task_mode or "standard").lower().strip()
+    if mode == "unrestricted":
+        return [
+            ("abliteration", model_override or default_for("abliteration")),
+            ("openrouter", default_for("openrouter")),
+            ("gemini", default_for("gemini")),
+            ("cloudflare", default_for("cloudflare")),
+        ]
+    if mode == "fast_triage":
+        return [
+            ("cloudflare", model_override or default_for("cloudflare")),
+            ("gemini", "gemini-3.5-flash-lite"),
+            ("abliteration", "abliterated-model-large-flash-v2"),
+            ("openrouter", "openrouter/free"),
+        ]
+    if mode == "coding":
+        return [
+            ("gemini", model_override or "gemini-4-neon"),
+            ("openrouter", default_for("openrouter")),
+            ("abliteration", default_for("abliteration")),
+            ("cloudflare", "@cf/qwen/qwen2.5-coder-32b-instruct"),
+        ]
+    if mode == "local":
+        return [
+            ("freellmapi", model_override or default_for("freellmapi")),
+            ("cloudflare", default_for("cloudflare")),
+            ("gemini", default_for("gemini")),
+            ("abliteration", "abliterated-model-large-flash-v2"),
+        ]
+    # standard (proposals, evaluations, everyday tasks)
+    return [
+        ("gemini", model_override or default_for("gemini")),
+        ("cloudflare", default_for("cloudflare")),
+        ("openrouter", default_for("openrouter")),
+        ("abliteration", "abliterated-model-large-flash-v2"),
+    ]
+
+
+async def generate_ai_response(
+    prompt: str,
+    system_instruction: str = "",
+    task_mode: str = "standard",
+    provider_override: str = "auto",
+    model_override: str = "",
+    reasoning_effort: str = "",
+    temperature: float = 0.4,
+) -> dict[str, Any]:
+    cfg = get_runtime_config()
+    started = time.perf_counter()
+    effort = reasoning_effort or cfg["abliteration_reasoning_effort"] or "low"
+    plan = _build_route_plan(task_mode, provider_override, model_override, cfg)
+
+    errors: list[str] = []
+    for idx, (prov, mod) in enumerate(plan):
+        try:
+            if prov == "abliteration":
+                if not cfg["abliteration_api_key"]:
+                    raise RuntimeError("not configured")
+                text = await _call_abliteration(prompt, system_instruction, mod, effort, temperature)
+            elif prov == "gemini":
+                if not (cfg["gemini_api_key"] or cfg["gemini_api_key_backup"]):
+                    raise RuntimeError("not configured")
+                text = await _call_gemini_with_backup(prompt, system_instruction, mod)
+            elif prov == "openrouter":
+                if not cfg["openrouter_api_key"]:
+                    raise RuntimeError("not configured")
+                text = await _call_openrouter(prompt, system_instruction, mod, temperature)
+            elif prov == "cloudflare":
+                if not (cfg["cloudflare_account_id"] and cfg["cloudflare_api_token"]):
+                    raise RuntimeError("not configured")
+                text = await _call_cloudflare(prompt, system_instruction, mod)
+            elif prov == "freellmapi":
+                if not cfg["freellmapi_url"]:
+                    raise RuntimeError("not configured")
+                text = await _call_freellmapi(prompt, system_instruction, mod, temperature)
+            else:
+                raise RuntimeError(f"Unknown provider {prov}")
+
+            fallback_note = ""
+            if idx > 0 and errors:
+                fallback_note = f"Auto-failover from {plan[0][0]} ({errors[0][:70]}) → {prov}/{mod}"
+
+            return {
+                "text": text,
+                "provider": prov,
+                "model": mod,
+                "route": f"{prov}/{mod}",
+                "fallback_note": fallback_note,
+                "latency_ms": int((time.perf_counter() - started) * 1000),
+            }
+        except Exception as exc:
+            errors.append(f"{prov}: {exc}")
+
+    raise RuntimeError("All configured AI providers failed: " + " | ".join(errors))
+
+
+async def check_providers_health() -> dict[str, Any]:
+    cfg = get_runtime_config()
+    results: dict[str, Any] = {}
+
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        # Abliteration
+        if cfg["abliteration_api_key"]:
+            try:
+                r = await client.get(
+                    f"{cfg['abliteration_base_url']}/models",
+                    headers={"Authorization": f"Bearer {cfg['abliteration_api_key']}"},
+                )
+                cnt = len(r.json().get("data", [])) if r.status_code == 200 else 0
+                results["abliteration"] = {"ok": r.status_code == 200, "detail": f"Live ({cnt} models)" if r.status_code == 200 else f"HTTP {r.status_code}"}
+            except Exception as e:
+                results["abliteration"] = {"ok": False, "detail": str(e)[:80]}
+        else:
+            results["abliteration"] = {"ok": False, "detail": "Not configured"}
+
+        # Gemini
+        keys = [k for k in [cfg["gemini_api_key"], cfg["gemini_api_key_backup"]] if k]
+        if keys:
+            try:
+                txt = await _call_gemini_with_backup("Reply OK", "", cfg["gemini_model"] or "gemini-helium")
+                results["gemini"] = {"ok": bool(txt), "detail": f"Live ({len(keys)} key(s), {cfg['gemini_model']})"}
+            except Exception as e:
+                results["gemini"] = {"ok": False, "detail": str(e)[:90]}
+        else:
+            results["gemini"] = {"ok": False, "detail": "Not configured"}
+
+        # OpenRouter
+        if cfg["openrouter_api_key"]:
+            try:
+                r = await client.get(
+                    "https://openrouter.ai/api/v1/auth/key",
+                    headers={"Authorization": f"Bearer {cfg['openrouter_api_key']}"},
+                )
+                results["openrouter"] = {"ok": r.status_code == 200, "detail": "Live & Authorized" if r.status_code == 200 else f"HTTP {r.status_code}"}
+            except Exception as e:
+                results["openrouter"] = {"ok": False, "detail": str(e)[:80]}
+        else:
+            results["openrouter"] = {"ok": False, "detail": "Not configured"}
+
+        # Cloudflare Workers AI
+        if cfg["cloudflare_account_id"] and cfg["cloudflare_api_token"]:
+            try:
+                r = await client.get(
+                    "https://api.cloudflare.com/client/v4/user/tokens/verify",
+                    headers={"Authorization": f"Bearer {cfg['cloudflare_api_token']}"},
+                )
+                results["cloudflare"] = {"ok": r.status_code == 200, "detail": "Live (Workers AI Active)" if r.status_code == 200 else f"HTTP {r.status_code}"}
+            except Exception as e:
+                results["cloudflare"] = {"ok": False, "detail": str(e)[:80]}
+        else:
+            results["cloudflare"] = {"ok": False, "detail": "Not configured"}
+
+        # Dev.to
+        if cfg["devto_api_key"]:
+            try:
+                r = await client.get(
+                    "https://dev.to/api/users/me",
+                    headers={"api-key": cfg["devto_api_key"], "User-Agent": "EarnAgent/1.0"},
+                )
+                if r.status_code == 200:
+                    u = r.json().get("username", "user")
+                    results["devto"] = {"ok": True, "detail": f"Live (@{u})"}
+                else:
+                    results["devto"] = {"ok": False, "detail": f"Key invalid/expired (HTTP {r.status_code})"}
+            except Exception as e:
+                results["devto"] = {"ok": False, "detail": str(e)[:80]}
+        else:
+            results["devto"] = {"ok": False, "detail": "Not configured"}
+
+        # Local FreeLLMAPI
+        if cfg["freellmapi_url"]:
+            try:
+                r = await client.get(f"{cfg['freellmapi_url']}/models", timeout=2.0)
+                results["freellmapi"] = {"ok": r.status_code == 200, "detail": "Online on 127.0.0.1:3001" if r.status_code == 200 else f"HTTP {r.status_code}"}
+            except Exception:
+                results["freellmapi"] = {"ok": False, "detail": "Offline (start local port 3001)"}
+        else:
+            results["freellmapi"] = {"ok": False, "detail": "Not configured"}
+
+    return results

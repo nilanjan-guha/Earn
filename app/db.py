@@ -1,0 +1,427 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timezone
+from typing import Any
+
+from app.config import BASE_DIR
+
+DB_PATH = BASE_DIR / "earn_agent.db"
+BOUNTY_SOURCES = {"github_bounty", "bug_bounty", "devpost_challenge", "custom"}
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    with get_conn() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                title TEXT NOT NULL,
+                company TEXT DEFAULT '',
+                url TEXT DEFAULT '',
+                category TEXT DEFAULT '',
+                tags TEXT DEFAULT '[]',
+                budget_text TEXT DEFAULT '',
+                description TEXT DEFAULT '',
+                published_at TEXT DEFAULT '',
+                discovered_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'discovered',
+                fit_score INTEGER DEFAULT 0,
+                scam_risk TEXT DEFAULT 'low',
+                scam_notes TEXT DEFAULT '',
+                ai_summary TEXT DEFAULT '',
+                estimated_inr REAL DEFAULT 0,
+                human_action_needed INTEGER DEFAULT 0,
+                human_action_title TEXT DEFAULT '',
+                human_action_details TEXT DEFAULT '',
+                manual_cost_inr REAL DEFAULT 0,
+                human_approved INTEGER DEFAULT 0,
+                route_used TEXT DEFAULT '',
+                model_used TEXT DEFAULT '',
+                proposal_text TEXT DEFAULT '',
+                deliverable_markdown TEXT DEFAULT '',
+                deliverable_path TEXT DEFAULT '',
+                invoice_amount_inr REAL DEFAULT 0,
+                invoice_path TEXT DEFAULT '',
+                paid_amount_inr REAL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS spawned_agents (
+                id TEXT PRIMARY KEY,
+                bounty_id TEXT NOT NULL,
+                bounty_title TEXT NOT NULL,
+                agent_name TEXT NOT NULL,
+                specialty TEXT NOT NULL,
+                provider_route TEXT DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'spawning',
+                workspace_dir TEXT DEFAULT '',
+                zip_path TEXT DEFAULT '',
+                files_created TEXT DEFAULT '[]',
+                summary TEXT DEFAULT '',
+                payout_guide TEXT DEFAULT '',
+                error_text TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS ledger_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                entry_type TEXT NOT NULL,
+                amount_inr REAL NOT NULL,
+                job_id TEXT DEFAULT '',
+                note TEXT DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS agent_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                level TEXT NOT NULL DEFAULT 'info',
+                source TEXT NOT NULL DEFAULT 'agent',
+                message TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS custom_feeds (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                url TEXT UNIQUE NOT NULL,
+                enabled INTEGER DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+
+
+def purge_non_bounty_jobs() -> int:
+    """Remove all salaried company-job listings so only pure paid bounties & challenges remain."""
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            DELETE FROM jobs
+            WHERE source NOT IN ('github_bounty', 'bug_bounty', 'devpost_challenge', 'custom')
+              AND source NOT LIKE 'rss:%'
+            """
+        )
+        return cur.rowcount or 0
+
+
+def log_event(message: str, level: str = "info", source: str = "agent") -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO agent_logs (level, source, message, created_at) VALUES (?, ?, ?, ?)",
+            (level, source, message, utc_now()),
+        )
+        conn.execute(
+            "DELETE FROM agent_logs WHERE id NOT IN (SELECT id FROM agent_logs ORDER BY id DESC LIMIT 250)"
+        )
+
+
+def list_logs(limit: int = 80) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM agent_logs ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _row_to_job(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    try:
+        d["tags"] = json.loads(d.get("tags") or "[]")
+    except Exception:
+        d["tags"] = []
+    d["human_action_needed"] = bool(d.get("human_action_needed"))
+    d["human_approved"] = bool(d.get("human_approved"))
+    return d
+
+
+def upsert_discovered_job(job: dict[str, Any]) -> bool:
+    now = utc_now()
+    with get_conn() as conn:
+        existing = conn.execute("SELECT id FROM jobs WHERE id = ?", (job["id"],)).fetchone()
+        if existing:
+            return False
+        conn.execute(
+            """
+            INSERT INTO jobs (
+                id, source, title, company, url, category, tags, budget_text,
+                description, published_at, discovered_at, status, fit_score,
+                scam_risk, scam_notes, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                job["id"],
+                job.get("source", "github_bounty"),
+                job.get("title", "Untitled Bounty"),
+                job.get("company", ""),
+                job.get("url", ""),
+                job.get("category", "Paid Bounty"),
+                json.dumps(job.get("tags", [])),
+                job.get("budget_text", ""),
+                job.get("description", ""),
+                job.get("published_at", now),
+                now,
+                job.get("status", "discovered"),
+                int(job.get("fit_score", 0)),
+                job.get("scam_risk", "low"),
+                job.get("scam_notes", ""),
+                now,
+            ),
+        )
+    return True
+
+
+def list_jobs(status: str | None = None, source: str | None = None, limit: int = 160) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if status and status != "all":
+        clauses.append("status = ?")
+        params.append(status)
+    if source and source != "all":
+        clauses.append("source = ?")
+        params.append(source)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(limit)
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT * FROM jobs
+            {where}
+            ORDER BY
+                CASE status
+                    WHEN 'working' THEN 1
+                    WHEN 'ready_for_review' THEN 2
+                    WHEN 'awaiting_human_action' THEN 3
+                    WHEN 'discovered' THEN 4
+                    WHEN 'submitted' THEN 5
+                    WHEN 'paid' THEN 6
+                    ELSE 7
+                END,
+                CASE source
+                    WHEN 'github_bounty' THEN 1
+                    WHEN 'bug_bounty' THEN 2
+                    WHEN 'devpost_challenge' THEN 3
+                    ELSE 4
+                END,
+                fit_score DESC,
+                updated_at DESC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+    return [_row_to_job(r) for r in rows]
+
+
+def get_job(job_id: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    return _row_to_job(row) if row else None
+
+
+def update_job(job_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+    if not fields:
+        return get_job(job_id)
+    allowed = {
+        "status",
+        "fit_score",
+        "scam_risk",
+        "scam_notes",
+        "ai_summary",
+        "estimated_inr",
+        "human_action_needed",
+        "human_action_title",
+        "human_action_details",
+        "manual_cost_inr",
+        "human_approved",
+        "route_used",
+        "model_used",
+        "proposal_text",
+        "deliverable_markdown",
+        "deliverable_path",
+        "invoice_amount_inr",
+        "invoice_path",
+        "paid_amount_inr",
+        "budget_text",
+    }
+    clean: dict[str, Any] = {}
+    for k, v in fields.items():
+        if k not in allowed:
+            continue
+        clean[k] = (1 if v else 0) if isinstance(v, bool) else v
+    clean["updated_at"] = utc_now()
+    assignments = ", ".join(f"{k} = ?" for k in clean.keys())
+    values = list(clean.values()) + [job_id]
+    with get_conn() as conn:
+        conn.execute(f"UPDATE jobs SET {assignments} WHERE id = ?", values)
+    return get_job(job_id)
+
+
+# ---------- Spawned Specialist Agents ----------
+
+def _row_to_agent(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    try:
+        d["files_created"] = json.loads(d.get("files_created") or "[]")
+    except Exception:
+        d["files_created"] = []
+    return d
+
+
+def create_spawned_agent(record: dict[str, Any]) -> dict[str, Any]:
+    now = utc_now()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO spawned_agents (
+                id, bounty_id, bounty_title, agent_name, specialty, provider_route,
+                status, workspace_dir, zip_path, files_created, summary, payout_guide,
+                error_text, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record["id"],
+                record["bounty_id"],
+                record["bounty_title"],
+                record["agent_name"],
+                record["specialty"],
+                record.get("provider_route", ""),
+                record.get("status", "spawning"),
+                record.get("workspace_dir", ""),
+                record.get("zip_path", ""),
+                json.dumps(record.get("files_created", [])),
+                record.get("summary", ""),
+                record.get("payout_guide", ""),
+                record.get("error_text", ""),
+                now,
+                now,
+            ),
+        )
+    return get_spawned_agent(record["id"])  # type: ignore[return-value]
+
+
+def update_spawned_agent(agent_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+    allowed = {
+        "agent_name",
+        "specialty",
+        "provider_route",
+        "status",
+        "workspace_dir",
+        "zip_path",
+        "files_created",
+        "summary",
+        "payout_guide",
+        "error_text",
+    }
+    clean: dict[str, Any] = {}
+    for k, v in fields.items():
+        if k not in allowed:
+            continue
+        clean[k] = json.dumps(v) if k == "files_created" and isinstance(v, list) else v
+    clean["updated_at"] = utc_now()
+    assignments = ", ".join(f"{k} = ?" for k in clean.keys())
+    with get_conn() as conn:
+        conn.execute(f"UPDATE spawned_agents SET {assignments} WHERE id = ?", list(clean.values()) + [agent_id])
+    return get_spawned_agent(agent_id)
+
+
+def get_spawned_agent(agent_id: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM spawned_agents WHERE id = ?", (agent_id,)).fetchone()
+    return _row_to_agent(row) if row else None
+
+
+def list_spawned_agents(limit: int = 80) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM spawned_agents ORDER BY updated_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [_row_to_agent(r) for r in rows]
+
+
+def get_agents_for_bounty(bounty_id: str) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM spawned_agents WHERE bounty_id = ? ORDER BY updated_at DESC",
+            (bounty_id,),
+        ).fetchall()
+    return [_row_to_agent(r) for r in rows]
+
+
+# ---------- Ledger & Feeds ----------
+
+def add_ledger_entry(
+    entry_type: str, amount_inr: float, note: str = "", job_id: str = ""
+) -> dict[str, Any]:
+    now = utc_now()
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO ledger_entries (entry_type, amount_inr, job_id, note, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (entry_type, float(amount_inr), job_id, note, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM ledger_entries WHERE id = ?", (cur.lastrowid,)
+        ).fetchone()
+    return dict(row)
+
+
+def get_ledger_summary(budget_cap_inr: float) -> dict[str, Any]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM ledger_entries ORDER BY id DESC LIMIT 100"
+        ).fetchall()
+        totals = conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(CASE WHEN entry_type = 'manual_expense' THEN amount_inr ELSE 0 END), 0) AS expenses,
+                COALESCE(SUM(CASE WHEN entry_type = 'client_earning' THEN amount_inr ELSE 0 END), 0) AS earnings
+            FROM ledger_entries
+            """
+        ).fetchone()
+    expenses = float(totals["expenses"] or 0.0)
+    earnings = float(totals["earnings"] or 0.0)
+    return {
+        "budget_cap_inr": float(budget_cap_inr),
+        "total_manual_expenses_inr": round(expenses, 2),
+        "total_earnings_inr": round(earnings, 2),
+        "net_profit_inr": round(earnings - expenses, 2),
+        "remaining_budget_inr": round(max(0.0, float(budget_cap_inr) - expenses), 2),
+        "entries": [dict(r) for r in rows],
+    }
+
+
+def list_custom_feeds() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM custom_feeds ORDER BY id DESC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def add_custom_feed(name: str, url: str) -> dict[str, Any]:
+    now = utc_now()
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO custom_feeds (name, url, enabled, created_at) VALUES (?, ?, 1, ?)",
+            (name.strip(), url.strip(), now),
+        )
+        row = conn.execute("SELECT * FROM custom_feeds WHERE url = ?", (url.strip(),)).fetchone()
+    return dict(row)
+
+
+def delete_custom_feed(feed_id: int) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM custom_feeds WHERE id = ?", (feed_id,))

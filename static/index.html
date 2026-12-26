@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Earn Multi-Agent Bounty Factory</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">₹</div>
+      <div>
+        <h1>Multi-Agent Bounty Factory</h1>
+        <div class="sub">Scout Agent (Paid Bounties Only) &rarr; Dynamic Specialist Solver Agents &rarr; Codebase &amp;
+          Payout Kit</div>
+      </div>
+    </div>
+    <div class="top-controls">
+      <button id="scanner-pill" type="button" class="pill green clickable"
+        title="Pause or resume continuous bounty scanning">
+        <span id="scanner-dot" class="dot pulse"></span>
+        <span id="scanner-text">Scout Scan ON</span>
+      </button>
+      <button id="autospawn-pill" type="button" class="pill amber clickable"
+        title="Automatically spawn a dedicated Specialist Solver Agent for each new top GitHub bounty (safe cap: 5/session)">
+        <span id="autospawn-text">Auto-Spawn Agents: OFF</span>
+      </button>
+      <button id="btn-scan-now" type="button" class="btn primary sm">Scan Bounties Now</button>
+      <span id="ab-pill" class="pill violet">Abliteration</span>
+      <span id="gem-pill" class="pill green">Gemini</span>
+      <span id="cf-pill" class="pill blue">Cloudflare AI</span>
+      <button id="upi-pill" type="button" class="pill green clickable" title="Receive-only UPI saved in .env">UPI: Not
+        Set</button>
+      <button id="btn-stop-server" type="button" class="btn rose sm" title="Stop the local server cleanly">Stop
+        Server</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">GitHub Code Bounties</div>
+        <div id="kpi-gh-bounties" class="kpi-value">0</div>
+        <div id="kpi-last-scan" class="kpi-sub">Scout scanning live repos...</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Authorized Bug Bounties</div>
+        <div id="kpi-bug-bounties" class="kpi-value">0</div>
+        <div class="kpi-sub">Paid HackerOne open programs</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Online Cash Challenges</div>
+        <div id="kpi-challenges" class="kpi-value">0</div>
+        <div class="kpi-sub">Live Devpost prize pools</div>
+      </div>
+      <div class="kpi-card highlight">
+        <div class="kpi-label">Spawned Specialist Agents</div>
+        <div id="kpi-agents-count" class="kpi-value">0</div>
+        <div id="kpi-agents-sub" class="kpi-sub">Real agent codebases in agents/</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Confirmed Payouts</div>
+        <div id="kpi-earnings" class="kpi-value earnings">₹0</div>
+        <div id="kpi-net" class="kpi-sub">Net tracked profit: ₹0</div>
+      </div>
+    </section>
+
+    <nav class="tabs" aria-label="Bounty Factory sections">
+      <button type="button" class="tab-btn active" data-tab="bounties">Live Bounties &amp; Agent Spawner</button>
+      <button type="button" class="tab-btn" data-tab="agents">Spawned Specialist Agents (Codebase)</button>
+      <button type="button" class="tab-btn" data-tab="upi">UPI Settlement &amp; Ledger</button>
+      <button type="button" class="tab-btn" data-tab="settings">Logs &amp; Settings (.env)</button>
+    </nav>
+
+    <!-- TAB 1: LIVE BOUNTIES -->
+    <section id="tab-bounties" class="tab-panel active">
+      <div class="filter-bar">
+        <div class="filter-pills">
+          <button type="button" class="filter-pill active" data-filter="all" data-source="all">All Bounties</button>
+          <button type="button" class="filter-pill" data-filter="all" data-source="github_bounty">GitHub Code
+            Bounties</button>
+          <button type="button" class="filter-pill" data-filter="all" data-source="bug_bounty">Bug Bounties
+            (HackerOne)</button>
+          <button type="button" class="filter-pill" data-filter="all" data-source="devpost_challenge">Cash Challenges
+            (Devpost)</button>
+          <button type="button" class="filter-pill" data-filter="ready_for_review" data-source="all">Solved by
+            Agents</button>
+          <button type="button" class="filter-pill" data-filter="paid" data-source="all">Paid</button>
+        </div>
+        <button id="btn-open-custom-bounty" type="button" class="btn emerald sm">+ Add Direct Bounty</button>
+      </div>
+
+      <div class="split-layout">
+        <div class="panel">
+          <div class="panel-header">
+            <strong>Live Paid Bounties (Scout Results)</strong>
+            <span id="bounty-list-count" class="muted-sm">0 bounties</span>
+          </div>
+          <div id="bounty-list" class="job-list"></div>
+        </div>
+
+        <div id="bounty-inspector" class="panel">
+          <p class="muted-text">Select any scanned bounty on the left to spawn a dedicated Specialist Solver Agent into
+            <code>agents/</code>, build real solution files + ZIP bundle, and view exact claim/payout steps.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: SPAWNED SPECIALIST AGENTS -->
+    <section id="tab-agents" class="tab-panel">
+      <div class="split-layout">
+        <div class="panel">
+          <div class="panel-header">
+            <strong>Dynamically Created Agents (<code>agents/</code>)</strong>
+            <span id="agent-list-count" class="muted-sm">0 agents</span>
+          </div>
+          <div id="agent-list" class="job-list"></div>
+        </div>
+
+        <div id="agent-inspector" class="panel">
+          <p class="muted-text">Every time you solve a bounty, the Orchestrator creates a new specialist sub-agent
+            inside <code>agents/&lt;agent_id&gt;/</code> with its own <code>agent_spec.json</code>, standalone
+            <code>agent_runner.py</code>, generated code files under <code>solution/</code>, and downloadable
+            <code>solution_bundle.zip</code>. Select an agent on the left to inspect its generated code.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: UPI SETTLEMENT & LEDGER -->
+    <section id="tab-upi" class="tab-panel">
+      <div class="split-layout">
+        <div class="panel">
+          <h3 class="panel-heading">Direct UPI Payout Kit (Receive-Only)</h3>
+          <div class="safety-note">
+            Your receive-only <code>USER_UPI_ID</code> from <code>.env</code> is embedded into direct client/bounty
+            invoices and scannable QR codes so payments go directly to your bank account. Platform bounties
+            (GitHub/Algora/HackerOne/Devpost) pay through your verified platform account first.
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="quick-upi-amount">Amount (₹ INR, 0 = Payer Enters)</label>
+              <input id="quick-upi-amount" type="number" min="0" step="1" value="1000" />
+            </div>
+            <div class="field">
+              <label for="quick-upi-note">Bounty / Deliverable Note</label>
+              <input id="quick-upi-note" type="text" value="Bounty Solution Payout" />
+            </div>
+          </div>
+          <button id="btn-gen-quick-upi" type="button" class="btn emerald">Generate UPI QR &amp; Settlement
+            Text</button>
+          <div id="quick-upi-result" class="upi-box hidden"></div>
+        </div>
+
+        <div class="panel">
+          <h3 class="panel-heading">Bounty Earnings &amp; Expense Ledger</h3>
+          <div class="form-grid">
+            <div class="field">
+              <label for="ledger-type">Entry Type</label>
+              <select id="ledger-type">
+                <option value="client_earning">Bounty / Payout Received (+₹)</option>
+                <option value="manual_expense">Manual Expense (-₹)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ledger-amount">Amount (₹ INR)</label>
+              <input id="ledger-amount" type="number" min="1" step="1" placeholder="e.g. 2500" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="ledger-note">Note</label>
+            <input id="ledger-note" type="text" placeholder="e.g. GitHub Algora bounty payout" />
+          </div>
+          <button id="btn-add-ledger" type="button" class="btn primary sm">Add Ledger Entry</button>
+          <div id="ledger-list" class="log-list mt-14"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: LOGS & SETTINGS -->
+    <section id="tab-settings" class="tab-panel">
+      <div class="split-layout">
+        <div class="panel">
+          <div class="panel-header">
+            <h3>Live Multi-Agent Activity Stream</h3>
+            <button id="btn-refresh-state" type="button" class="btn sm">Refresh</button>
+          </div>
+          <div id="log-list" class="log-list"></div>
+
+          <h3 class="panel-heading mt-14">Custom Bounty RSS Feeds</h3>
+          <div class="field">
+            <label for="feed-name">Feed Name</label>
+            <input id="feed-name" type="text" placeholder="e.g. Custom Bounty Feed" />
+          </div>
+          <div class="field">
+            <label for="feed-url">Public RSS / Atom URL</label>
+            <input id="feed-url" type="url" placeholder="https://..." />
+          </div>
+          <button id="btn-add-feed" type="button" class="btn primary sm">Add Bounty Feed</button>
+          <div id="feed-list" class="feed-list"></div>
+        </div>
+
+        <div class="panel">
+          <h3 class="panel-heading">Environment Settings (<code>.env</code>)</h3>
+          <div class="safety-note">
+            <strong>Security Rule:</strong> Only store your receive-only <code>USER_UPI_ID</code> (e.g.
+            <code>yourname@bank</code>). Never store UPI PINs, OTPs, or bank passwords.
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="set-upi-id">Receive-Only UPI ID (<code>USER_UPI_ID</code>)</label>
+              <input id="set-upi-id" type="text" placeholder="yourname@bank" />
+            </div>
+            <div class="field">
+              <label for="set-payee-name">Payee Name (<code>USER_PAYEE_NAME</code>)</label>
+              <input id="set-payee-name" type="text" placeholder="Your Full Name" />
+            </div>
+            <div class="field">
+              <label for="set-ab-model">Abliteration Solver Model</label>
+              <select id="set-ab-model"></select>
+            </div>
+            <div class="field">
+              <label for="set-ab-effort">Abliteration Reasoning Effort</label>
+              <select id="set-ab-effort">
+                <option value="low">low (Fast)</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="set-gem-model">Gemini Model (2-Key Failover)</label>
+              <select id="set-gem-model"></select>
+            </div>
+            <div class="field">
+              <label for="set-cf-model">Cloudflare AI Model (Architect / Triage)</label>
+              <select id="set-cf-model"></select>
+            </div>
+            <div class="field">
+              <label for="set-or-model">OpenRouter Specialist Model</label>
+              <select id="set-or-model"></select>
+            </div>
+            <div class="field">
+              <label for="set-interval">Scout Scan Interval (Seconds, min 30)</label>
+              <input id="set-interval" type="number" min="30" step="10" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="set-skills">Your Technical Skills (for Bounty Fit Scoring)</label>
+            <input id="set-skills" type="text" placeholder="python, javascript, react, automation, ai, security" />
+          </div>
+          <div class="action-row">
+            <button id="btn-save-settings" type="button" class="btn emerald">Save Settings to .env</button>
+            <button id="btn-test-providers" type="button" class="btn primary">Test All API Keys Live</button>
+          </div>
+          <div id="provider-health-grid" class="health-grid"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ADD CUSTOM BOUNTY MODAL -->
+  <div id="custom-bounty-modal" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Add Custom Paid Bounty / Problem to Solve</h3>
+        <button id="btn-close-modal" type="button" class="btn sm">Close</button>
+      </div>
+      <div class="field">
+        <label for="cb-title">Bounty / Problem Title *</label>
+        <input id="cb-title" type="text" placeholder="e.g. Fix WebSocket reconnect memory leak in Python repo" />
+      </div>
+      <div class="form-grid">
+        <div class="field">
+          <label for="cb-company">Repo / Source</label>
+          <input id="cb-company" type="text" placeholder="e.g. owner/repo or Direct Bounty" />
+        </div>
+        <div class="field">
+          <label for="cb-budget">Reward Text</label>
+          <input id="cb-budget" type="text" value="₹2,000 Bounty" />
+        </div>
+      </div>
+      <div class="field">
+        <label for="cb-url">Bounty Issue / Page URL</label>
+        <input id="cb-url" type="url" placeholder="https://github.com/..." />
+      </div>
+      <div class="field">
+        <label for="cb-desc">Full Problem Description / Acceptance Criteria *</label>
+        <textarea id="cb-desc" rows="5"
+          placeholder="Paste the issue details, bug reproduction, or bounty specs..."></textarea>
+      </div>
+      <button id="btn-submit-custom-bounty" type="button" class="btn primary">Add to Bounty Scanner</button>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+</body>
+
+</html>

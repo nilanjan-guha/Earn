@@ -1,0 +1,192 @@
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from dotenv import dotenv_values, load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+ENV_PATH = BASE_DIR / ".env"
+DELIVERABLES_DIR = BASE_DIR / "deliverables"
+DELIVERABLES_DIR.mkdir(parents=True, exist_ok=True)
+AGENTS_DIR = BASE_DIR / "agents"
+AGENTS_DIR.mkdir(parents=True, exist_ok=True)
+
+UPI_REGEX = re.compile(r"^[a-zA-Z0-9._\-]{2,256}@[a-zA-Z0-9.\-]{2,64}$")
+
+ALLOWED_ENV_KEYS = {
+    "ABLITERATION_API_KEY",
+    "ABLITERATION_API_URL",
+    "ABLITERATION_BASE_URL",
+    "ABLITERATION_MODEL",
+    "ABLITERATION_REASONING_EFFORT",
+    "GEMINI_API_KEY",
+    "GEMINI_API_KEY_BACKUP",
+    "GEMINI_MODEL",
+    "OPENROUTER_API_KEY",
+    "OPENROUTER_MODEL",
+    "FREELLMAPI_URL",
+    "FREELLMAPI_API_KEY",
+    "FREELLMAPI_MODEL",
+    "CLOUDFLARE_ACCOUNT_ID",
+    "CLOUDFLARE_API_TOKEN",
+    "CLOUDFLARE_AI_MODEL",
+    "DEVTO_API_KEY",
+    "MUAPI_API_KEY",
+    "TELEGRAM_API_ID",
+    "TELEGRAM_API_HASH",
+    "USER_UPI_ID",
+    "USER_PAYEE_NAME",
+    "USER_SKILLS",
+    "AUTO_SCAN_INTERVAL_SEC",
+    "MANUAL_BUDGET_CAP_INR",
+}
+
+
+def reload_env() -> dict[str, str]:
+    if ENV_PATH.exists():
+        load_dotenv(ENV_PATH, override=True)
+        raw = dotenv_values(ENV_PATH)
+        return {k: (v or "") for k, v in raw.items() if k}
+    return {}
+
+
+def mask_secret(value: str) -> str:
+    value = (value or "").strip()
+    if not value:
+        return ""
+    if len(value) <= 10:
+        return "*" * len(value)
+    return f"{value[:6]}...{value[-4:]}"
+
+
+def validate_upi_id(upi_id: str) -> tuple[bool, str]:
+    upi_id = (upi_id or "").strip()
+    if not upi_id:
+        return True, ""
+    if not UPI_REGEX.match(upi_id):
+        return False, "UPI ID should look like name@bank (receive-only UPI handle, never a PIN or password)."
+    return True, ""
+
+
+def get_runtime_config() -> dict[str, Any]:
+    env = reload_env()
+
+    def _get(k: str, default: str = "") -> str:
+        return (env.get(k) or os.getenv(k) or default).strip()
+
+    skills_raw = _get("USER_SKILLS", "python,javascript,react,web development,automation,ai,copywriting")
+    skills = [s.strip() for s in skills_raw.split(",") if s.strip()]
+    try:
+        interval = max(30, int(_get("AUTO_SCAN_INTERVAL_SEC", "300") or 300))
+    except ValueError:
+        interval = 300
+    try:
+        budget_cap = max(0.0, float(_get("MANUAL_BUDGET_CAP_INR", "1000") or 1000))
+    except ValueError:
+        budget_cap = 1000.0
+
+    return {
+        "abliteration_api_key": _get("ABLITERATION_API_KEY"),
+        "abliteration_api_url": _get(
+            "ABLITERATION_API_URL", "https://api.abliteration.ai/v1/chat/completions"
+        ),
+        "abliteration_base_url": _get(
+            "ABLITERATION_BASE_URL", "https://api.abliteration.ai/v1"
+        ).rstrip("/"),
+        "abliteration_model": _get("ABLITERATION_MODEL", "arlen-1") or "arlen-1",
+        "abliteration_reasoning_effort": _get("ABLITERATION_REASONING_EFFORT", "low") or "low",
+        "gemini_api_key": _get("GEMINI_API_KEY"),
+        "gemini_api_key_backup": _get("GEMINI_API_KEY_BACKUP"),
+        "gemini_model": _get("GEMINI_MODEL", "gemini-helium") or "gemini-helium",
+        "openrouter_api_key": _get("OPENROUTER_API_KEY"),
+        "openrouter_model": _get("OPENROUTER_MODEL", "openrouter/free") or "openrouter/free",
+        "freellmapi_url": _get("FREELLMAPI_URL", "http://127.0.0.1:3001/v1").rstrip("/"),
+        "freellmapi_api_key": _get("FREELLMAPI_API_KEY"),
+        "freellmapi_model": _get("FREELLMAPI_MODEL", "default") or "default",
+        "cloudflare_account_id": _get("CLOUDFLARE_ACCOUNT_ID"),
+        "cloudflare_api_token": _get("CLOUDFLARE_API_TOKEN"),
+        "cloudflare_ai_model": _get(
+            "CLOUDFLARE_AI_MODEL", "@cf/meta/llama-3.1-8b-instruct"
+        )
+        or "@cf/meta/llama-3.1-8b-instruct",
+        "devto_api_key": _get("DEVTO_API_KEY"),
+        "muapi_api_key": _get("MUAPI_API_KEY"),
+        "telegram_api_id": _get("TELEGRAM_API_ID"),
+        "telegram_api_hash": _get("TELEGRAM_API_HASH"),
+        "user_upi_id": _get("USER_UPI_ID"),
+        "user_payee_name": _get("USER_PAYEE_NAME"),
+        "user_skills": skills,
+        "user_skills_csv": ", ".join(skills),
+        "auto_scan_interval_sec": interval,
+        "manual_budget_cap_inr": budget_cap,
+    }
+
+
+def get_public_config() -> dict[str, Any]:
+    cfg = get_runtime_config()
+    return {
+        "abliteration_configured": bool(cfg["abliteration_api_key"]),
+        "abliteration_key_preview": mask_secret(cfg["abliteration_api_key"]),
+        "abliteration_model": cfg["abliteration_model"],
+        "abliteration_reasoning_effort": cfg["abliteration_reasoning_effort"],
+        "gemini_configured": bool(cfg["gemini_api_key"] or cfg["gemini_api_key_backup"]),
+        "gemini_key_count": int(bool(cfg["gemini_api_key"])) + int(bool(cfg["gemini_api_key_backup"])),
+        "gemini_key_preview": mask_secret(cfg["gemini_api_key"]),
+        "gemini_model": cfg["gemini_model"],
+        "openrouter_configured": bool(cfg["openrouter_api_key"]),
+        "openrouter_key_preview": mask_secret(cfg["openrouter_api_key"]),
+        "openrouter_model": cfg["openrouter_model"],
+        "cloudflare_configured": bool(cfg["cloudflare_account_id"] and cfg["cloudflare_api_token"]),
+        "cloudflare_ai_model": cfg["cloudflare_ai_model"],
+        "freellmapi_configured": bool(cfg["freellmapi_url"]),
+        "freellmapi_url": cfg["freellmapi_url"],
+        "freellmapi_model": cfg["freellmapi_model"],
+        "devto_configured": bool(cfg["devto_api_key"]),
+        "telegram_configured": bool(cfg["telegram_api_id"] and cfg["telegram_api_hash"]),
+        "user_upi_id": cfg["user_upi_id"],
+        "user_payee_name": cfg["user_payee_name"],
+        "user_skills": cfg["user_skills"],
+        "user_skills_csv": cfg["user_skills_csv"],
+        "auto_scan_interval_sec": cfg["auto_scan_interval_sec"],
+        "manual_budget_cap_inr": cfg["manual_budget_cap_inr"],
+    }
+
+
+def update_env_values(updates: dict[str, str]) -> dict[str, Any]:
+    filtered: dict[str, str] = {}
+    for key, val in updates.items():
+        if key not in ALLOWED_ENV_KEYS:
+            continue
+        clean_val = str(val).replace("\r", "").replace("\n", "").strip()
+        if key == "USER_UPI_ID":
+            ok, err = validate_upi_id(clean_val)
+            if not ok:
+                raise ValueError(err)
+        filtered[key] = clean_val
+
+    existing_lines: list[str] = []
+    if ENV_PATH.exists():
+        existing_lines = ENV_PATH.read_text(encoding="utf-8").splitlines()
+
+    seen: set[str] = set()
+    new_lines: list[str] = []
+    for line in existing_lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            k = stripped.split("=", 1)[0].strip()
+            if k in filtered:
+                new_lines.append(f"{k}={filtered[k]}")
+                seen.add(k)
+                continue
+        new_lines.append(line)
+
+    for k, v in filtered.items():
+        if k not in seen:
+            new_lines.append(f"{k}={v}")
+
+    ENV_PATH.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    reload_env()
+    return get_public_config()
