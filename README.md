@@ -1,36 +1,33 @@
-# Earn — Multi-Agent Bounty Factory
+# Earn Autopilot — Multi-Agent Bounty Engineering System
 
-A local multi-agent web application that continuously scans public paid coding bounties, authorized HackerOne bug bounty programs, and online Devpost cash challenges, then dynamically spawns dedicated specialist solver agents inside `agents/<agent_id>/` to generate real solution code, submission guides, downloadable ZIP bundles, and offline UPI settlement invoices.
+An automated local bounty discovery, repository patching, cross-model review, and payout-routing system built for real open-source and crypto/INR bounties.
 
-## Architecture
+## Key Capabilities
 
-- **Scout Agent (`app/scanner.py`):** Continuously monitors live public paid bounties:
-  - GitHub Paid Code Bounties (`algora.io`, `label:bounty`, `💎 Bounty`, USD bounties)
-  - Official Authorized Paid HackerOne Bug Bounty Programs (with published in-scope assets)
-  - Devpost Online Cash Coding Challenges
-  - Custom public bounty RSS feeds
-- **5-Provider Precision AI Router (`app/ai_router.py`):**
-  - **Abliteration AI** (dynamically discovers all models on `/v1/models`, e.g., `arlen-1`, `abliterated-model-large-flash-v2`)
-  - **Google Gemini** (`google-genai` Interactions API with primary + backup key failover)
-  - **Cloudflare Workers AI** (fast free-tier architecting & triage)
-  - **OpenRouter** (`openrouter/free` and specialist coding models)
-  - **Local FreeLLMAPI** (`http://127.0.0.1:3001/v1` when running locally)
-- **Dynamic Specialist Agent Spawner (`app/agent.py`):**
-  - Creates a dedicated folder per bounty in `agents/<agent_id>/` containing `agent_spec.json`, standalone `agent_runner.py`, real generated code files in `solution/`, `SUBMISSION_GUIDE.md`, and `solution_bundle.zip`.
-- **Direct UPI Settlement Kit & Ledger:**
-  - Uses receive-only `USER_UPI_ID` from `.env` to generate offline scannable NPCI UPI QR codes and printable HTML invoices.
+- **Scout 2.0 (`app/scanner.py`):** Continuously monitors live public paid bounties across:
+  - **GitHub Paid Code Bounties** (`USDC`/`USDT`, `ETH`/`BTC`, `algora.io`, `opire.dev`, `polar.sh`, `issuehunt.io`, `label:bounty`)
+  - **Superteam Earn** (live open crypto coding, writing, and research bounties with live submission counts)
+  - **Authorized Bug Bounty Programs** (HackerOne + Bugcrowd paid open scopes)
+  - **Devpost Online Cash Challenges**
+- **Winnability & Competition Ranking (`app/db.py`, `app/scanner.py`):** Scores every bounty 0–99 based on collectibility, low competition (few/zero comments or submissions), freshness, and realistic solve scope.
+- **Blockchain Network Safety Guard:** Detects exact currency and chain (`ERC-20`, `BSC`, `Bitcoin`, `Solana`, `Base`, `Arbitrum`, `Polygon`, `Direct UPI`, `USD`) and shows an explicit **Chain Mismatch Warning** whenever a bounty chain does not match your configured deposit addresses.
+- **Real GitHub Repo Cloning + Cross-Model Critic + Self-Repair (`app/agent.py`):**
+  1. Shallow-clones the target GitHub bounty repository into an isolated `agents/<agent_id>/repo/` workspace and reads real source files + issue comments.
+  2. Spawns a dedicated specialist agent (`agent_spec.json`, standalone `agent_runner.py`), patches real repo files, and generates a genuine `solution.patch` (`git diff`).
+  3. Runs safe non-executing static syntax checks (`py_compile`, `node --check`, JSON validation).
+  4. Audits the patch with an **independent second AI provider** (e.g., Gemini reviewing Abliteration) and triggers an automatic **Self-Repair pass** escalated to a frontier coding model if syntax fails or Critic score < 78.
+  5. Packages `solution.patch`, modified files, and `PR_CLAIM_MESSAGE.md` into `solution_bundle.zip`.
+- **Minimal Single-Screen Approval Bar (`static/`):**
+  - Inline `Inspect Patch` viewer, `ZIP` download, Critic/Syntax quality badges, network-safe `Copy Address`, **1-Click Fork & Push Branch (PR)** (strictly human-triggered & gated behind Critic score ≥ 70 + clean syntax), and live earnings ledger.
 
-## Setup
+## Quick Start
 
 1. Install dependencies:
    ```bash
    pip install -r requirements.txt
    ```
-2. Copy `.env.example` to `.env` and fill in your API keys and receive-only `USER_UPI_ID` (never commit `.env` or store UPI PINs/OTPs):
-   ```bash
-   cp .env.example .env
-   ```
-3. Run the local control center:
+2. Copy `.env.example` to `.env` and fill in your API keys and receive-only UPI / CoinDCX deposit addresses (never commit `.env` or store private keys/PINs/OTPs).
+3. Run locally:
    ```bash
    python run.py
    ```

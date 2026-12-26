@@ -8,7 +8,6 @@ from typing import Any
 from app.config import BASE_DIR
 
 DB_PATH = BASE_DIR / "earn_agent.db"
-BOUNTY_SOURCES = {"github_bounty", "bug_bounty", "devpost_challenge", "custom"}
 
 
 def utc_now() -> str:
@@ -39,6 +38,8 @@ def init_db() -> None:
                 discovered_at TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'discovered',
                 fit_score INTEGER DEFAULT 0,
+                win_score INTEGER DEFAULT 50,
+                competition_note TEXT DEFAULT '',
                 scam_risk TEXT DEFAULT 'low',
                 scam_notes TEXT DEFAULT '',
                 ai_summary TEXT DEFAULT '',
@@ -56,6 +57,10 @@ def init_db() -> None:
                 invoice_amount_inr REAL DEFAULT 0,
                 invoice_path TEXT DEFAULT '',
                 paid_amount_inr REAL DEFAULT 0,
+                currency TEXT DEFAULT 'USD',
+                network TEXT DEFAULT '',
+                chain_match TEXT DEFAULT 'check',
+                payout_instructions TEXT DEFAULT '',
                 updated_at TEXT NOT NULL
             );
 
@@ -73,8 +78,28 @@ def init_db() -> None:
                 summary TEXT DEFAULT '',
                 payout_guide TEXT DEFAULT '',
                 error_text TEXT DEFAULT '',
+                repo_cloned INTEGER DEFAULT 0,
+                review_score INTEGER DEFAULT 0,
+                review_notes TEXT DEFAULT '',
+                syntax_ok INTEGER DEFAULT 1,
+                syntax_report TEXT DEFAULT '',
+                repaired INTEGER DEFAULT 0,
+                rounds_run INTEGER DEFAULT 1,
+                improvement_history TEXT DEFAULT '[]',
+                pr_compare_url TEXT DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS model_telemetry (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                task_type TEXT NOT NULL,
+                critic_score INTEGER DEFAULT 0,
+                syntax_ok INTEGER DEFAULT 1,
+                latency_ms INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS ledger_entries (
@@ -104,14 +129,41 @@ def init_db() -> None:
             """
         )
 
+        # Safe schema migrations for existing SQLite databases
+        job_cols = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        for col, ddl in [
+            ("currency", "TEXT DEFAULT 'USD'"),
+            ("network", "TEXT DEFAULT ''"),
+            ("chain_match", "TEXT DEFAULT 'check'"),
+            ("payout_instructions", "TEXT DEFAULT ''"),
+            ("win_score", "INTEGER DEFAULT 50"),
+            ("competition_note", "TEXT DEFAULT ''"),
+        ]:
+            if col not in job_cols:
+                conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
+
+        ag_cols = {r["name"] for r in conn.execute("PRAGMA table_info(spawned_agents)").fetchall()}
+        for col, ddl in [
+            ("repo_cloned", "INTEGER DEFAULT 0"),
+            ("review_score", "INTEGER DEFAULT 0"),
+            ("review_notes", "TEXT DEFAULT ''"),
+            ("syntax_ok", "INTEGER DEFAULT 1"),
+            ("syntax_report", "TEXT DEFAULT ''"),
+            ("repaired", "INTEGER DEFAULT 0"),
+            ("rounds_run", "INTEGER DEFAULT 1"),
+            ("improvement_history", "TEXT DEFAULT '[]'"),
+            ("pr_compare_url", "TEXT DEFAULT ''"),
+        ]:
+            if col not in ag_cols:
+                conn.execute(f"ALTER TABLE spawned_agents ADD COLUMN {col} {ddl}")
+
 
 def purge_non_bounty_jobs() -> int:
-    """Remove all salaried company-job listings so only pure paid bounties & challenges remain."""
     with get_conn() as conn:
         cur = conn.execute(
             """
             DELETE FROM jobs
-            WHERE source NOT IN ('github_bounty', 'bug_bounty', 'devpost_challenge', 'custom')
+            WHERE source NOT IN ('github_bounty', 'superteam_bounty', 'bug_bounty', 'devpost_challenge', 'custom')
               AND source NOT LIKE 'rss:%'
             """
         )
@@ -125,7 +177,7 @@ def log_event(message: str, level: str = "info", source: str = "agent") -> None:
             (level, source, message, utc_now()),
         )
         conn.execute(
-            "DELETE FROM agent_logs WHERE id NOT IN (SELECT id FROM agent_logs ORDER BY id DESC LIMIT 250)"
+            "DELETE FROM agent_logs WHERE id NOT IN (SELECT id FROM agent_logs ORDER BY id DESC LIMIT 300)"
         )
 
 
@@ -153,14 +205,33 @@ def upsert_discovered_job(job: dict[str, Any]) -> bool:
     with get_conn() as conn:
         existing = conn.execute("SELECT id FROM jobs WHERE id = ?", (job["id"],)).fetchone()
         if existing:
+            conn.execute(
+                """
+                UPDATE jobs
+                SET win_score = ?, competition_note = ?, currency = ?, network = ?,
+                    chain_match = ?, payout_instructions = ?, updated_at = ?
+                WHERE id = ? AND status = 'discovered'
+                """,
+                (
+                    int(job.get("win_score", 50)),
+                    job.get("competition_note", ""),
+                    job.get("currency", "USD"),
+                    job.get("network", ""),
+                    job.get("chain_match", "check"),
+                    job.get("payout_instructions", ""),
+                    now,
+                    job["id"],
+                ),
+            )
             return False
         conn.execute(
             """
             INSERT INTO jobs (
                 id, source, title, company, url, category, tags, budget_text,
                 description, published_at, discovered_at, status, fit_score,
-                scam_risk, scam_notes, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                win_score, competition_note, scam_risk, scam_notes,
+                currency, network, chain_match, payout_instructions, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 job["id"],
@@ -176,15 +247,21 @@ def upsert_discovered_job(job: dict[str, Any]) -> bool:
                 now,
                 job.get("status", "discovered"),
                 int(job.get("fit_score", 0)),
+                int(job.get("win_score", 50)),
+                job.get("competition_note", ""),
                 job.get("scam_risk", "low"),
                 job.get("scam_notes", ""),
+                job.get("currency", "USD"),
+                job.get("network", ""),
+                job.get("chain_match", "check"),
+                job.get("payout_instructions", ""),
                 now,
             ),
         )
     return True
 
 
-def list_jobs(status: str | None = None, source: str | None = None, limit: int = 160) -> list[dict[str, Any]]:
+def list_jobs(status: str | None = None, source: str | None = None, limit: int = 180) -> list[dict[str, Any]]:
     clauses: list[str] = []
     params: list[Any] = []
     if status and status != "all":
@@ -210,12 +287,7 @@ def list_jobs(status: str | None = None, source: str | None = None, limit: int =
                     WHEN 'paid' THEN 6
                     ELSE 7
                 END,
-                CASE source
-                    WHEN 'github_bounty' THEN 1
-                    WHEN 'bug_bounty' THEN 2
-                    WHEN 'devpost_challenge' THEN 3
-                    ELSE 4
-                END,
+                win_score DESC,
                 fit_score DESC,
                 updated_at DESC
             LIMIT ?
@@ -237,6 +309,8 @@ def update_job(job_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
     allowed = {
         "status",
         "fit_score",
+        "win_score",
+        "competition_note",
         "scam_risk",
         "scam_notes",
         "ai_summary",
@@ -255,6 +329,10 @@ def update_job(job_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
         "invoice_path",
         "paid_amount_inr",
         "budget_text",
+        "currency",
+        "network",
+        "chain_match",
+        "payout_instructions",
     }
     clean: dict[str, Any] = {}
     for k, v in fields.items():
@@ -263,9 +341,8 @@ def update_job(job_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
         clean[k] = (1 if v else 0) if isinstance(v, bool) else v
     clean["updated_at"] = utc_now()
     assignments = ", ".join(f"{k} = ?" for k in clean.keys())
-    values = list(clean.values()) + [job_id]
     with get_conn() as conn:
-        conn.execute(f"UPDATE jobs SET {assignments} WHERE id = ?", values)
+        conn.execute(f"UPDATE jobs SET {assignments} WHERE id = ?", list(clean.values()) + [job_id])
     return get_job(job_id)
 
 
@@ -277,6 +354,13 @@ def _row_to_agent(row: sqlite3.Row) -> dict[str, Any]:
         d["files_created"] = json.loads(d.get("files_created") or "[]")
     except Exception:
         d["files_created"] = []
+    try:
+        d["improvement_history"] = json.loads(d.get("improvement_history") or "[]")
+    except Exception:
+        d["improvement_history"] = []
+    d["repo_cloned"] = bool(d.get("repo_cloned"))
+    d["syntax_ok"] = bool(d.get("syntax_ok"))
+    d["repaired"] = bool(d.get("repaired"))
     return d
 
 
@@ -288,8 +372,9 @@ def create_spawned_agent(record: dict[str, Any]) -> dict[str, Any]:
             INSERT OR REPLACE INTO spawned_agents (
                 id, bounty_id, bounty_title, agent_name, specialty, provider_route,
                 status, workspace_dir, zip_path, files_created, summary, payout_guide,
-                error_text, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                error_text, repo_cloned, review_score, review_notes, syntax_ok,
+                syntax_report, repaired, pr_compare_url, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 record["id"],
@@ -305,6 +390,13 @@ def create_spawned_agent(record: dict[str, Any]) -> dict[str, Any]:
                 record.get("summary", ""),
                 record.get("payout_guide", ""),
                 record.get("error_text", ""),
+                1 if record.get("repo_cloned") else 0,
+                int(record.get("review_score", 0)),
+                record.get("review_notes", ""),
+                1 if record.get("syntax_ok", True) else 0,
+                record.get("syntax_report", ""),
+                1 if record.get("repaired") else 0,
+                record.get("pr_compare_url", ""),
                 now,
                 now,
             ),
@@ -324,12 +416,26 @@ def update_spawned_agent(agent_id: str, fields: dict[str, Any]) -> dict[str, Any
         "summary",
         "payout_guide",
         "error_text",
+        "repo_cloned",
+        "review_score",
+        "review_notes",
+        "syntax_ok",
+        "syntax_report",
+        "repaired",
+        "rounds_run",
+        "improvement_history",
+        "pr_compare_url",
     }
     clean: dict[str, Any] = {}
     for k, v in fields.items():
         if k not in allowed:
             continue
-        clean[k] = json.dumps(v) if k == "files_created" and isinstance(v, list) else v
+        if k in {"files_created", "improvement_history"} and isinstance(v, list):
+            clean[k] = json.dumps(v)
+        elif isinstance(v, bool):
+            clean[k] = 1 if v else 0
+        else:
+            clean[k] = v
     clean["updated_at"] = utc_now()
     assignments = ", ".join(f"{k} = ?" for k in clean.keys())
     with get_conn() as conn:
@@ -368,23 +474,16 @@ def add_ledger_entry(
     now = utc_now()
     with get_conn() as conn:
         cur = conn.execute(
-            """
-            INSERT INTO ledger_entries (entry_type, amount_inr, job_id, note, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
+            "INSERT INTO ledger_entries (entry_type, amount_inr, job_id, note, created_at) VALUES (?, ?, ?, ?, ?)",
             (entry_type, float(amount_inr), job_id, note, now),
         )
-        row = conn.execute(
-            "SELECT * FROM ledger_entries WHERE id = ?", (cur.lastrowid,)
-        ).fetchone()
+        row = conn.execute("SELECT * FROM ledger_entries WHERE id = ?", (cur.lastrowid,)).fetchone()
     return dict(row)
 
 
 def get_ledger_summary(budget_cap_inr: float) -> dict[str, Any]:
     with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT * FROM ledger_entries ORDER BY id DESC LIMIT 100"
-        ).fetchall()
+        rows = conn.execute("SELECT * FROM ledger_entries ORDER BY id DESC LIMIT 100").fetchall()
         totals = conn.execute(
             """
             SELECT
@@ -425,3 +524,43 @@ def add_custom_feed(name: str, url: str) -> dict[str, Any]:
 def delete_custom_feed(feed_id: int) -> None:
     with get_conn() as conn:
         conn.execute("DELETE FROM custom_feeds WHERE id = ?", (feed_id,))
+
+
+# ---------- Self-Optimizing Model Telemetry ----------
+
+def record_model_telemetry(
+    provider: str,
+    model: str,
+    task_type: str,
+    critic_score: int,
+    syntax_ok: bool,
+    latency_ms: int,
+) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO model_telemetry (provider, model, task_type, critic_score, syntax_ok, latency_ms, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (provider, model, task_type, int(critic_score), 1 if syntax_ok else 0, int(latency_ms), utc_now()),
+        )
+
+
+def get_model_leaderboard() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                provider,
+                model,
+                COUNT(*) AS runs,
+                ROUND(AVG(critic_score), 1) AS avg_score,
+                ROUND(AVG(syntax_ok) * 100.0, 0) AS syntax_pass_pct,
+                ROUND(AVG(latency_ms), 0) AS avg_latency_ms
+            FROM model_telemetry
+            GROUP BY provider, model
+            ORDER BY avg_score DESC, syntax_pass_pct DESC, runs DESC
+            LIMIT 12
+            """
+        ).fetchall()
+    return [dict(r) for r in rows]

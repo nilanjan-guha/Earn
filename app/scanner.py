@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import html
+import os
 import re
+import time
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote_plus
 
@@ -15,7 +19,7 @@ from app.db import list_custom_feeds, log_event, upsert_discovered_job
 HTML_TAG_RE = re.compile(r"<[^>]+>")
 WHITESPACE_RE = re.compile(r"\s+")
 REWARD_RE = re.compile(
-    r"(\$\s?[\d,]+(?:\.\d{1,2})?(?:\s?(?:USD|USDC|USDT))?|₹\s?[\d,]+(?:\.\d{1,2})?|\d+\s?(?:USD|USDC))",
+    r"(\$\s?[\d,]+(?:\.\d{1,2})?(?:\s?(?:USD|USDC|USDT))?|₹\s?[\d,]+(?:\.\d{1,2})?|\d+(?:\.\d+)?\s?(?:USD|USDC|USDT|ETH|BTC|SOL|INR))",
     re.IGNORECASE,
 )
 
@@ -32,6 +36,57 @@ SCAM_PATTERNS = [
     "guaranteed daily income",
     "double your money",
 ]
+
+UNSUPPORTED_EVM_CHAINS = [
+    ("solana", "Solana"),
+    ("spl ", "Solana"),
+    ("base network", "Base"),
+    ("on base", "Base"),
+    ("base chain", "Base"),
+    ("arbitrum", "Arbitrum"),
+    ("polygon", "Polygon"),
+    ("matic", "Polygon"),
+    ("optimism", "Optimism"),
+    ("trc20", "TRON TRC-20"),
+    ("trc-20", "TRON TRC-20"),
+    ("tron", "TRON TRC-20"),
+    ("lightning", "Bitcoin Lightning"),
+]
+
+SUPPORTED_EVM_CHAINS = [
+    ("erc20", "ERC-20 (Ethereum)"),
+    ("erc-20", "ERC-20 (Ethereum)"),
+    ("ethereum mainnet", "ERC-20 (Ethereum)"),
+    ("bsc", "BSC (BEP-20)"),
+    ("bep20", "BSC (BEP-20)"),
+    ("bep-20", "BSC (BEP-20)"),
+    ("binance smart chain", "BSC (BEP-20)"),
+    ("bnb chain", "BSC (BEP-20)"),
+]
+
+# HTTP ETag cache: url -> (etag, parsed_json_payload) so 304 Not Modified costs ZERO GitHub rate limit!
+_etag_cache: dict[str, tuple[str, Any]] = {}
+
+
+async def _get_json_etag(
+    client: httpx.AsyncClient, url: str, headers: dict[str, str] | None = None
+) -> tuple[int, Any, bool]:
+    """Fetch JSON using HTTP ETag caching. Returns (status_code, json_data, was_cached_304)."""
+    req_headers = dict(headers or {})
+    cached = _etag_cache.get(url)
+    if cached:
+        req_headers["If-None-Match"] = cached[0]
+
+    resp = await client.get(url, headers=req_headers)
+    if resp.status_code == 304 and cached:
+        return 200, cached[1], True
+    if resp.status_code == 200:
+        data = resp.json()
+        etag = resp.headers.get("ETag") or resp.headers.get("etag")
+        if etag:
+            _etag_cache[url] = (etag, data)
+        return 200, data, False
+    return resp.status_code, None, False
 
 
 def strip_html(raw: str, max_len: int = 2800) -> str:
@@ -54,7 +109,7 @@ def quick_scam_check(title: str, description: str) -> tuple[str, str]:
     if hits:
         return (
             "high",
-            f"Warning: Suspicious upfront-payment wording ({', '.join(hits)}). Real bounties NEVER charge a fee to participate.",
+            f"Warning: Suspicious upfront-payment wording ({', '.join(hits)}). Real bounties NEVER charge a fee.",
         )
     return ("low", "")
 
@@ -74,35 +129,321 @@ def _extract_reward(text: str, default: str = "Paid Bounty") -> str:
     return m.group(1).strip() if m else default
 
 
+def _extract_numeric_usd(budget_text: str) -> float:
+    m = re.search(r"[\d,]+(?:\.\d+)?", budget_text or "")
+    if not m:
+        return 0.0
+    try:
+        return float(m.group(0).replace(",", ""))
+    except ValueError:
+        return 0.0
+
+
+def _compute_age_hours(iso_ts: str) -> float | None:
+    if not iso_ts or len(iso_ts) < 10:
+        return None
+    try:
+        clean = iso_ts.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(clean)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        diff = (datetime.now(timezone.utc) - dt).total_seconds() / 3600.0
+        return max(0.0, diff)
+    except Exception:
+        return None
+
+
+def _format_age(age_hours: float | None) -> str:
+    if age_hours is None:
+        return ""
+    if age_hours < 1.0:
+        return f"{max(1, int(age_hours * 60))}m ago"
+    if age_hours < 24.0:
+        return f"{int(age_hours)}h ago"
+    return f"{int(age_hours / 24)}d ago"
+
+
+def detect_currency_network_and_payout(
+    budget_text: str,
+    title: str,
+    description: str,
+    source: str,
+    upi_id: str = "",
+) -> dict[str, str]:
+    cfg = get_runtime_config()
+    upi = (upi_id or cfg["user_upi_id"] or "set USER_UPI_ID in .env").strip()
+    usdc_evm = cfg["coindcx_usdc_erc20"] or cfg["coindcx_usdc_bsc"]
+    usdt_evm = cfg["coindcx_usdt_erc20"] or cfg["coindcx_usdt_bsc"]
+    eth_addr = cfg["coindcx_eth_erc20"]
+    btc_addr = cfg["coindcx_btc_address"]
+
+    blob = f"{budget_text} {title} {description[:900]}".lower()
+
+    if re.search(r"(?:₹|\binr\b|\brs\.?\s*\d|\brupees?\b|\bupi\b)", blob):
+        return {
+            "currency": "INR",
+            "network": "Direct UPI",
+            "chain_match": "matched",
+            "payout_instructions": f"CHAIN MATCHED (INR -> Direct UPI): {upi}. Open the generated UPI QR/invoice.",
+        }
+
+    unsupported_hit = next((label for kw, label in UNSUPPORTED_EVM_CHAINS if kw in blob), "")
+    supported_hit = next((label for kw, label in SUPPORTED_EVM_CHAINS if kw in blob), "")
+    if source == "superteam_bounty" and not supported_hit:
+        unsupported_hit = "Solana"
+
+    extra = cfg.get("extra_addresses", {})
+
+    if re.search(r"\busdc\b", blob):
+        if unsupported_hit and not supported_hit:
+            own = extra.get(("USDC", unsupported_hit))
+            if own:
+                return {
+                    "currency": "USDC",
+                    "network": unsupported_hit,
+                    "chain_match": "matched",
+                    "payout_instructions": f"COINDCX CHAIN MATCHED (USDC on {unsupported_hit}): {own}. Ready to claim!",
+                }
+            return {
+                "currency": "USDC",
+                "network": unsupported_hit,
+                "chain_match": "mismatch",
+                "payout_instructions": (
+                    f"CHAIN MISMATCH WARNING ({unsupported_hit} USDC): Do NOT paste your CoinDCX ERC-20/BSC address! "
+                    f"Get a matching {unsupported_hit} USDC deposit address first."
+                ),
+            }
+        if supported_hit:
+            return {
+                "currency": "USDC",
+                "network": supported_hit,
+                "chain_match": "matched",
+                "payout_instructions": f"COINDCX CHAIN MATCHED (USDC on {supported_hit}): {usdc_evm}. Ready to claim!",
+            }
+        return {
+            "currency": "USDC",
+            "network": "Verify ERC-20/BSC",
+            "chain_match": "check",
+            "payout_instructions": (
+                f"VERIFY CHAIN BEFORE CLAIMING (USDC -> CoinDCX): {usdc_evm} "
+                "(ERC-20 Ethereum or BSC BEP-20 ONLY — never send Solana/Base/Polygon here)."
+            ),
+        }
+
+    if re.search(r"\busdt\b", blob):
+        if unsupported_hit and not supported_hit:
+            own = extra.get(("USDT", unsupported_hit))
+            if own:
+                return {
+                    "currency": "USDT",
+                    "network": unsupported_hit,
+                    "chain_match": "matched",
+                    "payout_instructions": f"COINDCX CHAIN MATCHED (USDT on {unsupported_hit}): {own}. Ready to claim!",
+                }
+            return {
+                "currency": "USDT",
+                "network": unsupported_hit,
+                "chain_match": "mismatch",
+                "payout_instructions": f"CHAIN MISMATCH WARNING ({unsupported_hit} USDT): Use a matching {unsupported_hit} deposit address first.",
+            }
+        if supported_hit:
+            return {
+                "currency": "USDT",
+                "network": supported_hit,
+                "chain_match": "matched",
+                "payout_instructions": f"COINDCX CHAIN MATCHED (USDT on {supported_hit}): {usdt_evm}. Ready to claim!",
+            }
+        return {
+            "currency": "USDT",
+            "network": "Verify ERC-20/BSC",
+            "chain_match": "check",
+            "payout_instructions": f"VERIFY CHAIN BEFORE CLAIMING (USDT -> CoinDCX): {usdt_evm} (ERC-20 or BSC ONLY).",
+        }
+
+    if re.search(r"\bsol\b", blob) and source == "superteam_bounty":
+        sol_addr = extra.get(("SOL", "Solana"))
+        if sol_addr:
+            return {
+                "currency": "SOL",
+                "network": "Solana",
+                "chain_match": "matched",
+                "payout_instructions": f"COINDCX CHAIN MATCHED (SOL on Solana): {sol_addr}. Ready to claim!",
+            }
+        return {
+            "currency": "SOL",
+            "network": "Solana",
+            "chain_match": "mismatch",
+            "payout_instructions": "CHAIN NOTICE (SOL on Solana): Use your CoinDCX SOL (Solana network) deposit address or Phantom wallet.",
+        }
+
+    if re.search(r"\bbtc\b|\bbitcoin\b", blob):
+        if "lightning" in blob:
+            return {
+                "currency": "BTC",
+                "network": "Bitcoin Lightning",
+                "chain_match": "mismatch",
+                "payout_instructions": "CHAIN MISMATCH WARNING (Lightning BTC): Verify on-chain BTC support before using your bc1q address.",
+            }
+        return {
+            "currency": "BTC",
+            "network": "Bitcoin Mainnet",
+            "chain_match": "matched",
+            "payout_instructions": f"COINDCX CHAIN MATCHED (BTC Mainnet): {btc_addr}. Ready to claim!",
+        }
+
+    if re.search(r"\beth\b|\bethereum\b", blob) and ("bounty" in blob or "reward" in blob or "prize" in blob):
+        if unsupported_hit and not supported_hit:
+            return {
+                "currency": "ETH",
+                "network": unsupported_hit,
+                "chain_match": "mismatch",
+                "payout_instructions": f"CHAIN MISMATCH WARNING (ETH on {unsupported_hit}): Verify network before using {eth_addr}.",
+            }
+        return {
+            "currency": "ETH",
+            "network": "ERC-20 (Ethereum)",
+            "chain_match": "matched",
+            "payout_instructions": f"COINDCX CHAIN MATCHED (ETH ERC-20): {eth_addr}. Verify Ethereum mainnet!",
+        }
+
+    return {
+        "currency": "USD",
+        "network": "USD Platform Rail",
+        "chain_match": "usd_only",
+        "payout_instructions": "USD ONLY (No USD app yet): Ask sponsor for USDC/USDT (ERC-20/BSC) to CoinDCX, or focus on Crypto/INR bounties listed above.",
+    }
+
+
+def detect_currency_and_payout(
+    budget_text: str, title: str, description: str, source: str, upi_id: str = ""
+) -> tuple[str, str]:
+    info = detect_currency_network_and_payout(budget_text, title, description, source, upi_id)
+    return info["currency"], info["payout_instructions"]
+
+
+def compute_winnability(
+    fit_score: int,
+    chain_match: str,
+    competition_count: int,
+    budget_text: str,
+    source: str,
+    has_clear_spec: bool,
+    published_at: str = "",
+) -> tuple[int, str]:
+    """Compute realistic 0-99 winnability score with First-Mover Freshness Snipe Bonus."""
+    score = int(fit_score * 0.42)
+
+    if chain_match == "matched":
+        score += 22
+    elif chain_match == "check":
+        score += 17
+    elif chain_match == "mismatch":
+        score += 8
+    else:
+        score += 2
+
+    age_h = _compute_age_hours(published_at)
+    age_tag = _format_age(age_h)
+
+    if competition_count == 0 and age_h is not None and age_h <= 6.0:
+        score += 26
+        comp_note = f"SNIPE TARGET ({age_tag}, 0 comments/PRs!)"
+    elif competition_count == 0:
+        score += 20
+        comp_note = f"Fresh ({age_tag or 'open'}, 0 comments yet!)"
+    elif competition_count <= 2:
+        score += 14
+        comp_note = f"Low competition ({competition_count} comments{', ' + age_tag if age_tag else ''})"
+    elif competition_count <= 6:
+        score += 6
+        comp_note = f"Moderate ({competition_count} comments{', ' + age_tag if age_tag else ''})"
+    else:
+        score -= 5
+        comp_note = f"Crowded ({competition_count} comments — check existing PRs)"
+
+    if age_h is not None:
+        if age_h <= 24.0 and competition_count <= 2:
+            score += 8
+        elif age_h > 24.0 * 60:
+            score -= 8
+
+    amt = _extract_numeric_usd(budget_text)
+    if 20 <= amt <= 1500:
+        score += 9
+    elif amt > 5000:
+        score -= 4
+
+    if has_clear_spec:
+        score += 5
+    if source == "github_bounty":
+        score += 4
+
+    return max(10, min(99, score)), comp_note
+
+
 async def _fetch_github_bounties(client: httpx.AsyncClient, skills: list[str]) -> list[dict[str, Any]]:
-    """Scan ONLY open GitHub issues with real paid bounties (Algora, IssueHunt, Polar, diamond Bounty, USD bounties)."""
+    gh_headers: dict[str, str] = {"Accept": "application/vnd.github+json"}
+    gh_token = os.getenv("GITHUB_TOKEN", "").strip()
+    if gh_token:
+        gh_headers["Authorization"] = f"Bearer {gh_token}"
+
     queries = [
-        'is:issue is:open "algora.io" in:body',
-        'is:issue is:open label:bounty',
-        'is:issue is:open label:"💎 Bounty"',
-        'is:issue is:open bounty USD in:title',
+        'is:issue is:open is:unlocked ("USDC" OR "USDT") bounty',
+        'is:issue is:open is:unlocked ("ETH" OR "BTC") bounty',
+        'is:issue is:open is:unlocked ("algora.io" OR "opire.dev" OR "polar.sh" OR "issuehunt.io") in:body',
+        'is:issue is:open is:unlocked label:bounty',
     ]
+
+    urls = [
+        f"https://api.github.com/search/issues?q={quote_plus(q)}&sort=updated&order=desc&per_page=15"
+        for q in queries
+    ]
+    responses = await asyncio.gather(
+        *[_get_json_etag(client, u, gh_headers) for u in urls],
+        return_exceptions=True,
+    )
+
     seen_urls: set[str] = set()
     bounties: list[dict[str, Any]] = []
+    cached_hits = 0
 
-    for q in queries:
-        url = f"https://api.github.com/search/issues?q={quote_plus(q)}&sort=updated&order=desc&per_page=12"
-        resp = await client.get(url, headers={"Accept": "application/vnd.github+json"})
-        if resp.status_code != 200:
+    for res in responses:
+        if isinstance(res, BaseException):
             continue
-        for item in resp.json().get("items", []):
+        status_code, payload, was_304 = res
+        if was_304:
+            cached_hits += 1
+        if status_code in {403, 429}:
+            log_event("GitHub Search rate limit reached — ETag cache active.", level="warn", source="scout")
+            continue
+        if status_code != 200 or not isinstance(payload, dict):
+            continue
+
+        for item in payload.get("items", []):
+            if item.get("locked") or item.get("pull_request"):
+                continue
             html_url = item.get("html_url", "")
             if not html_url or html_url in seen_urls:
                 continue
             seen_urls.add(html_url)
+
             title = (item.get("title") or "").strip()
             body = strip_html(item.get("body") or "")
             labels = [l.get("name", "") for l in (item.get("labels") or []) if l.get("name")]
+            if any(l.lower() in {"claimed", "paid", "completed", "won"} for l in labels):
+                continue
+
             repo_url = item.get("repository_url", "")
             repo_name = "/".join(repo_url.rstrip("/").split("/")[-2:]) if repo_url else "GitHub Repo"
             reward = _extract_reward(f"{title} {' '.join(labels)} {body[:800]}", "Open Code Bounty")
             scam_risk, scam_notes = quick_scam_check(title, body)
             fit = compute_skill_fit(title, labels + ["github", "bounty"], body, skills)
+            pay = detect_currency_network_and_payout(reward, title, body, "github_bounty")
+            comments_cnt = int(item.get("comments") or 0)
+            pub_ts = item.get("created_at") or item.get("updated_at") or ""
+            win_score, comp_note = compute_winnability(
+                fit, pay["chain_match"], comments_cnt, reward, "github_bounty", len(body) > 180, pub_ts
+            )
             bounties.append(
                 {
                     "id": make_job_id("ghbounty", html_url),
@@ -113,79 +454,158 @@ async def _fetch_github_bounties(client: httpx.AsyncClient, skills: list[str]) -
                     "category": "GitHub Paid Code Bounty",
                     "tags": (labels + ["github", "code-bounty"])[:8],
                     "budget_text": reward,
-                    "description": body or "Open paid GitHub bounty issue. Inspect the issue link for exact acceptance criteria.",
-                    "published_at": item.get("updated_at") or item.get("created_at") or "",
+                    "description": body or "Open GitHub paid bounty issue. See issue URL for acceptance criteria.",
+                    "published_at": pub_ts,
                     "fit_score": fit,
+                    "win_score": win_score,
+                    "competition_note": comp_note,
                     "scam_risk": scam_risk,
                     "scam_notes": scam_notes,
+                    **pay,
                 }
             )
+    if cached_hits:
+        log_event(f"ETag fast-path: {cached_hits}/{len(urls)} GitHub queries returned 304 (0 rate-limit cost).", level="info", source="scout")
     return bounties
 
 
-async def _fetch_hackerone_bug_bounties(client: httpx.AsyncClient, skills: list[str]) -> list[dict[str, Any]]:
-    """Fetch official, authorized paid Bug Bounty programs from HackerOne public scope directory."""
-    url = "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/hackerone_data.json"
-    resp = await client.get(url)
-    resp.raise_for_status()
-    programs = resp.json()
+async def _fetch_superteam_bounties(client: httpx.AsyncClient, skills: list[str]) -> list[dict[str, Any]]:
+    status_code, items, _ = await _get_json_etag(
+        client, "https://earn.superteam.fun/api/listings/?take=20&status=open"
+    )
+    if status_code != 200 or not isinstance(items, list):
+        return []
     bounties: list[dict[str, Any]] = []
-
-    paid_programs = [
-        p
-        for p in programs
-        if isinstance(p, dict)
-        and p.get("offers_bounties")
-        and p.get("submission_state") == "open"
-    ]
-    # Pick top 25 active paid programs with clear web/API/source-code scope
-    for prog in paid_programs[:25]:
-        name = (prog.get("name") or prog.get("handle") or "Bug Bounty Program").strip()
-        prog_url = prog.get("url") or f"https://hackerone.com/{prog.get('handle', '')}"
-        in_scope = (prog.get("targets") or {}).get("in_scope") or []
-        eligible = [t for t in in_scope if t.get("eligible_for_bounty")]
-        if not eligible:
+    for it in items:
+        if it.get("isWinnersAnnounced"):
             continue
-        asset_lines = [
-            f"- {t.get('asset_identifier', '')} ({t.get('asset_type', 'ASSET')})"
-            for t in eligible[:10]
-        ]
-        asset_types = list(dict.fromkeys(str(t.get("asset_type") or "") for t in eligible if t.get("asset_type")))
+        title = (it.get("title") or "").strip()
+        slug = (it.get("slug") or "").strip()
+        if not title or not slug:
+            continue
+        amt = it.get("rewardAmount") or it.get("maxRewardAsk") or 0
+        token = (it.get("token") or "USDC").upper()
+        reward = f"{amt} {token}" if amt else f"Paid {token}"
+        sponsor = (it.get("sponsor") or {}).get("name") or "Superteam Sponsor"
+        sub_count = int((it.get("_count") or {}).get("Submission") or 0)
+        deadline = (it.get("deadline") or "")[:10]
+        url = f"https://earn.superteam.fun/listings/{it.get('type', 'bounty')}/{slug}/"
         desc = (
-            f"Official Authorized Paid Bug Bounty Program on HackerOne: {name}.\n"
-            f"Eligible In-Scope Assets ({len(eligible)} total):\n"
-            + "\n".join(asset_lines)
-            + "\n\nResponsible Disclosure Only: Test strictly within published scope rules and submit verified reports on HackerOne to claim paid bounties."
+            f"Open Crypto Bounty on Superteam Earn hosted by {sponsor}.\n"
+            f"Reward: {reward} | Deadline: {deadline or 'Open'} | Existing Submissions: {sub_count}.\n"
+            f"Category: {it.get('type', 'bounty')} | Agent Access: {it.get('agentAccess', 'standard')}."
         )
-        fit = compute_skill_fit(name, asset_types + ["security", "web", "api"], desc, skills)
+        fit = compute_skill_fit(title, [token, "crypto", "writing", "coding"], desc, skills)
+        pay = detect_currency_network_and_payout(reward, title, desc, "superteam_bounty")
+        win_score, comp_note = compute_winnability(fit, pay["chain_match"], sub_count, reward, "superteam_bounty", True)
         bounties.append(
             {
-                "id": make_job_id("h1bounty", prog.get("handle") or prog_url),
-                "source": "bug_bounty",
-                "title": f"Bug Bounty: {name} ({len(eligible)} paid targets)",
-                "company": "HackerOne Authorized Program",
-                "url": prog_url,
-                "category": "Authorized Bug Bounty",
-                "tags": (asset_types[:5] + ["hackerone", "bug-bounty"]),
-                "budget_text": "Paid Bug Bounty",
+                "id": make_job_id("superteam", str(it.get("id") or slug)),
+                "source": "superteam_bounty",
+                "title": title,
+                "company": sponsor,
+                "url": url,
+                "category": "Superteam Crypto Bounty",
+                "tags": [token.lower(), "superteam", "crypto-bounty"],
+                "budget_text": reward,
                 "description": desc,
-                "published_at": "",
-                "fit_score": max(fit, 62),
+                "published_at": deadline,
+                "fit_score": fit,
+                "win_score": win_score,
+                "competition_note": comp_note,
                 "scam_risk": "low",
                 "scam_notes": "",
+                **pay,
             }
         )
     return bounties
 
 
-async def _fetch_devpost_challenges(client: httpx.AsyncClient, skills: list[str]) -> list[dict[str, Any]]:
-    """Fetch open online coding/AI cash prize challenges from Devpost."""
-    url = "https://devpost.com/api/hackathons?status[]=open&challenge_type[]=online&per_page=18"
-    resp = await client.get(url)
-    resp.raise_for_status()
+async def _fetch_authorized_bug_bounties(client: httpx.AsyncClient, skills: list[str]) -> list[dict[str, Any]]:
     bounties: list[dict[str, Any]] = []
+    h1_res, bc_res = await asyncio.gather(
+        _get_json_etag(client, "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/hackerone_data.json"),
+        _get_json_etag(client, "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/bugcrowd_data.json"),
+        return_exceptions=True,
+    )
 
-    for hk in resp.json().get("hackathons", []):
+    if not isinstance(h1_res, BaseException) and h1_res[0] == 200 and isinstance(h1_res[1], list):
+        paid = [p for p in h1_res[1] if isinstance(p, dict) and p.get("offers_bounties") and p.get("submission_state") == "open"]
+        for prog in paid[:15]:
+            name = (prog.get("name") or prog.get("handle") or "Program").strip()
+            prog_url = prog.get("url") or f"https://hackerone.com/{prog.get('handle', '')}"
+            eligible = [t for t in ((prog.get("targets") or {}).get("in_scope") or []) if t.get("eligible_for_bounty")]
+            if not eligible:
+                continue
+            assets = "\n".join(f"- {t.get('asset_identifier', '')} ({t.get('asset_type', '')})" for t in eligible[:8])
+            desc = f"Official Authorized HackerOne Paid Bug Bounty: {name}.\nIn-Scope Paid Assets ({len(eligible)}):\n{assets}"
+            fit = compute_skill_fit(name, ["security", "web", "api"], desc, skills)
+            pay = detect_currency_network_and_payout("USD Paid Bug Bounty", name, desc, "bug_bounty")
+            win_score, comp_note = compute_winnability(fit, pay["chain_match"], 5, "USD Bug Bounty", "bug_bounty", True)
+            bounties.append(
+                {
+                    "id": make_job_id("h1bounty", prog.get("handle") or prog_url),
+                    "source": "bug_bounty",
+                    "title": f"HackerOne Bug Bounty: {name} ({len(eligible)} targets)",
+                    "company": "HackerOne Authorized",
+                    "url": prog_url,
+                    "category": "Authorized Bug Bounty",
+                    "tags": ["hackerone", "bug-bounty"],
+                    "budget_text": "USD Bug Bounty",
+                    "description": desc,
+                    "published_at": "",
+                    "fit_score": fit,
+                    "win_score": win_score,
+                    "competition_note": comp_note,
+                    "scam_risk": "low",
+                    "scam_notes": "",
+                    **pay,
+                }
+            )
+
+    if not isinstance(bc_res, BaseException) and bc_res[0] == 200 and isinstance(bc_res[1], list):
+        paid_bc = [p for p in bc_res[1] if isinstance(p, dict) and (p.get("max_payout") or 0) > 0]
+        for prog in paid_bc[:12]:
+            name = (prog.get("name") or "Bugcrowd Program").strip()
+            prog_url = prog.get("url") or ""
+            max_pay = prog.get("max_payout") or 0
+            in_scope = (prog.get("targets") or {}).get("in_scope") or []
+            assets = "\n".join(f"- {t.get('target', '')} ({t.get('type', '')})" for t in in_scope[:8])
+            desc = f"Official Authorized Bugcrowd Paid Bug Bounty: {name} (Up to ${max_pay:,}).\nIn-Scope Assets:\n{assets}"
+            fit = compute_skill_fit(name, ["security", "web", "api"], desc, skills)
+            pay = detect_currency_network_and_payout(f"Up to ${max_pay:,} USD", name, desc, "bug_bounty")
+            win_score, comp_note = compute_winnability(fit, pay["chain_match"], 5, f"${max_pay}", "bug_bounty", True)
+            bounties.append(
+                {
+                    "id": make_job_id("bcbounty", prog_url or name),
+                    "source": "bug_bounty",
+                    "title": f"Bugcrowd Bug Bounty: {name}",
+                    "company": "Bugcrowd Authorized",
+                    "url": prog_url,
+                    "category": "Authorized Bug Bounty",
+                    "tags": ["bugcrowd", "bug-bounty"],
+                    "budget_text": f"Up to ${max_pay:,} USD",
+                    "description": desc,
+                    "published_at": "",
+                    "fit_score": fit,
+                    "win_score": win_score,
+                    "competition_note": comp_note,
+                    "scam_risk": "low",
+                    "scam_notes": "",
+                    **pay,
+                }
+            )
+    return bounties
+
+
+async def _fetch_devpost_challenges(client: httpx.AsyncClient, skills: list[str]) -> list[dict[str, Any]]:
+    status_code, payload, _ = await _get_json_etag(
+        client, "https://devpost.com/api/hackathons?status[]=open&challenge_type[]=online&per_page=15"
+    )
+    if status_code != 200 or not isinstance(payload, dict):
+        return []
+    bounties: list[dict[str, Any]] = []
+    for hk in payload.get("hackathons", []):
         title = strip_html(hk.get("title") or "").strip()
         if not title:
             continue
@@ -194,13 +614,10 @@ async def _fetch_devpost_challenges(client: httpx.AsyncClient, skills: list[str]
         dates = strip_html(hk.get("submission_period_dates") or "")
         themes = [t.get("name", "") for t in (hk.get("themes") or []) if t.get("name")]
         org = hk.get("organization_name") or "Devpost"
-        desc = (
-            f"Online Cash Coding Challenge hosted by {org}.\n"
-            f"Prize Pool: {prize} | Submission Window: {dates}.\n"
-            f"Themes: {', '.join(themes) or 'AI / Web / Software'}.\n"
-            f"Build a working project solving the challenge prompt and submit on Devpost."
-        )
+        desc = f"Online Cash Challenge by {org}. Prize Pool: {prize} | Window: {dates} | Themes: {', '.join(themes) or 'AI / Web'}."
         fit = compute_skill_fit(title, themes + ["challenge", "ai", "web"], desc, skills)
+        pay = detect_currency_network_and_payout(prize, title, desc, "devpost_challenge")
+        win_score, comp_note = compute_winnability(fit, pay["chain_match"], 4, prize, "devpost_challenge", True)
         bounties.append(
             {
                 "id": make_job_id("devpost", str(hk.get("id") or link)),
@@ -213,33 +630,30 @@ async def _fetch_devpost_challenges(client: httpx.AsyncClient, skills: list[str]
                 "budget_text": f"Prize: {prize}",
                 "description": desc,
                 "published_at": dates,
-                "fit_score": max(fit, 58),
+                "fit_score": fit,
+                "win_score": win_score,
+                "competition_note": comp_note,
                 "scam_risk": "low",
                 "scam_notes": "",
+                **pay,
             }
         )
     return bounties
 
 
-async def _fetch_custom_rss(
-    client: httpx.AsyncClient, name: str, url: str, skills: list[str]
-) -> list[dict[str, Any]]:
+async def _fetch_custom_rss(client: httpx.AsyncClient, name: str, url: str, skills: list[str]) -> list[dict[str, Any]]:
     resp = await client.get(url)
     resp.raise_for_status()
     root = ET.fromstring(resp.text)
     items = root.findall(".//item") or root.findall(".//{http://www.w3.org/2005/Atom}entry")
     out: list[dict[str, Any]] = []
     for item in items[:15]:
-        title = (
-            item.findtext("title")
-            or item.findtext("{http://www.w3.org/2005/Atom}title")
-            or "Bounty Feed Item"
-        ).strip()
+        title = (item.findtext("title") or item.findtext("{http://www.w3.org/2005/Atom}title") or "Bounty").strip()
         link = item.findtext("link") or ""
         if not link:
-            link_el = item.find("{http://www.w3.org/2005/Atom}link")
-            if link_el is not None:
-                link = link_el.attrib.get("href", "")
+            le = item.find("{http://www.w3.org/2005/Atom}link")
+            if le is not None:
+                link = le.attrib.get("href", "")
         raw_desc = (
             item.findtext("description")
             or item.findtext("{http://www.w3.org/2005/Atom}summary")
@@ -249,6 +663,9 @@ async def _fetch_custom_rss(
         desc = strip_html(raw_desc)
         reward = _extract_reward(f"{title} {desc[:500]}", "See Bounty")
         scam_risk, scam_notes = quick_scam_check(title, desc)
+        fit = compute_skill_fit(title, [name], desc, skills)
+        pay = detect_currency_network_and_payout(reward, title, desc, f"rss:{name}")
+        win_score, comp_note = compute_winnability(fit, pay["chain_match"], 1, reward, "rss", len(desc) > 100)
         out.append(
             {
                 "id": make_job_id("rss", link or f"{name}:{title}"),
@@ -261,19 +678,23 @@ async def _fetch_custom_rss(
                 "budget_text": reward,
                 "description": desc,
                 "published_at": "",
-                "fit_score": compute_skill_fit(title, [name], desc, skills),
+                "fit_score": fit,
+                "win_score": win_score,
+                "competition_note": comp_note,
                 "scam_risk": scam_risk,
                 "scam_notes": scam_notes,
+                **pay,
             }
         )
     return out
 
 
 async def run_bounty_scan(sources: list[str] | None = None) -> dict[str, Any]:
-    """Scout Agent: continuously scans ONLY paid bounties, authorized bug bounties, and cash challenges."""
+    """Parallel Scout 3.0: runs ALL public bounty feeds concurrently with HTTP ETag caching."""
+    started = time.perf_counter()
     cfg = get_runtime_config()
     skills = cfg["user_skills"]
-    selected = set(sources or ["github_bounty", "bug_bounty", "devpost_challenge", "rss"])
+    selected = set(sources or ["github_bounty", "superteam_bounty", "bug_bounty", "devpost_challenge", "rss"])
 
     fetched_total = 0
     newly_added = 0
@@ -281,43 +702,43 @@ async def run_bounty_scan(sources: list[str] | None = None) -> dict[str, Any]:
     source_stats: dict[str, Any] = {}
 
     async with httpx.AsyncClient(
-        timeout=18.0,
+        timeout=16.0,
         follow_redirects=True,
-        headers={"User-Agent": "EarnBountyScout/1.0 (Public Bounty Reader)"},
+        headers={"User-Agent": "EarnBountyScout/3.0 (Public Bounty Reader)"},
     ) as client:
-        fetchers: list[tuple[str, Any]] = []
+        tasks: list[tuple[str, Any]] = []
         if "github_bounty" in selected:
-            fetchers.append(("github_bounty", _fetch_github_bounties(client, skills)))
+            tasks.append(("github_bounty", _fetch_github_bounties(client, skills)))
+        if "superteam_bounty" in selected:
+            tasks.append(("superteam_bounty", _fetch_superteam_bounties(client, skills)))
         if "bug_bounty" in selected:
-            fetchers.append(("bug_bounty", _fetch_hackerone_bug_bounties(client, skills)))
+            tasks.append(("bug_bounty", _fetch_authorized_bug_bounties(client, skills)))
         if "devpost_challenge" in selected:
-            fetchers.append(("devpost_challenge", _fetch_devpost_challenges(client, skills)))
+            tasks.append(("devpost_challenge", _fetch_devpost_challenges(client, skills)))
         if "rss" in selected:
             for feed in list_custom_feeds():
                 if feed.get("enabled"):
-                    fetchers.append(
-                        (
-                            f"rss:{feed['name']}",
-                            _fetch_custom_rss(client, feed["name"], feed["url"], skills),
-                        )
-                    )
+                    tasks.append((f"rss:{feed['name']}", _fetch_custom_rss(client, feed["name"], feed["url"], skills)))
 
-        for name, coro in fetchers:
-            try:
-                items = await coro
-                added_here = 0
-                for bounty in items:
-                    if upsert_discovered_job(bounty):
-                        added_here += 1
-                        new_ids.append(bounty["id"])
-                fetched_total += len(items)
-                newly_added += added_here
-                source_stats[name] = {"fetched": len(items), "added": added_here, "ok": True}
-            except Exception as exc:
-                source_stats[name] = {"fetched": 0, "added": 0, "ok": False, "error": str(exc)[:140]}
+        results = await asyncio.gather(*(coro for _, coro in tasks), return_exceptions=True)
 
+        for (name, _), outcome in zip(tasks, results):
+            if isinstance(outcome, BaseException):
+                source_stats[name] = {"fetched": 0, "added": 0, "ok": False, "error": str(outcome)[:140]}
+                continue
+            items = outcome
+            added_here = 0
+            for bounty in items:
+                if upsert_discovered_job(bounty):
+                    added_here += 1
+                    new_ids.append(bounty["id"])
+            fetched_total += len(items)
+            newly_added += added_here
+            source_stats[name] = {"fetched": len(items), "added": added_here, "ok": True}
+
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
     log_event(
-        f"Scout Agent scan done: {fetched_total} live paid bounties checked, {newly_added} new bounties added.",
+        f"Parallel Scout 3.0 completed in {elapsed_ms}ms: {fetched_total} live bounties checked, {newly_added} new.",
         level="success" if newly_added else "info",
         source="scout",
     )
@@ -325,5 +746,6 @@ async def run_bounty_scan(sources: list[str] | None = None) -> dict[str, Any]:
         "fetched_total": fetched_total,
         "newly_added": newly_added,
         "new_ids": new_ids,
+        "elapsed_ms": elapsed_ms,
         "sources": source_stats,
     }
