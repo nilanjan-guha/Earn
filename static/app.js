@@ -2,6 +2,8 @@
 
 let state = null;
 let toastTimer = null;
+let activeView = "solved";
+let showFullLogs = false;
 const openPatches = new Set();
 
 function esc(str) {
@@ -12,7 +14,12 @@ function esc(str) {
     .replaceAll('"', "&quot;");
 }
 
-function toast(msg, ms = 3400) {
+function safeUrl(raw) {
+  const s = String(raw || "").trim();
+  return s.startsWith("https://") || s.startsWith("http://") ? s : "";
+}
+
+function toast(msg, ms = 3200) {
   const el = document.getElementById("toast");
   if (!el) return;
   el.textContent = msg;
@@ -31,371 +38,461 @@ async function api(path, options = {}) {
   return data;
 }
 
-function currencyBadge(bounty) {
-  const cur = (bounty.currency || "USD").toUpperCase();
-  const net = bounty.network || "";
-  const match = bounty.chain_match || "check";
-  if (match === "matched") {
-    return `<span class="pill green">&check; ${esc(cur)} (${esc(net || "Matched")})</span>`;
+async function copyText(text, label) {
+  if (!text) return toast(`No ${label} set in .env`);
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(`Copied ${label}`);
+  } catch {
+    toast(`Copy failed — open item manually`);
   }
-  if (match === "mismatch") {
-    return `<span class="pill rose">&excl; ${esc(cur)} (${esc(net || "Chain Mismatch")})</span>`;
-  }
-  if (match === "check") {
-    return `<span class="pill blue">${esc(cur)} (${esc(net || "Verify Chain")})</span>`;
-  }
-  return `<span class="pill amber">USD (No USD App)</span>`;
 }
 
-function claimAddressFor(bounty, cfg) {
-  if (bounty.chain_match === "mismatch" || bounty.chain_match === "usd_only") return "";
-  const cur = (bounty.currency || "USD").toUpperCase();
-  if (cur === "INR") return cfg.user_upi_id || "";
-  const m = String(bounty.payout_instructions || "").match(/\):\s*([A-Za-z0-9]{26,64})\b/);
-  return m ? m[1] : "";
+function currencyBadge(b) {
+  const cur = (b.currency || "USD").toUpperCase();
+  const net = b.network || "";
+  const m = b.chain_match || "check";
+  if (m === "matched") return `<span class="pill green">&check; ${esc(cur)}${net ? " · " + esc(net) : ""}</span>`;
+  if (m === "mismatch") return `<span class="pill rose">${esc(cur)} · ${esc(net || "Mismatch")}</span>`;
+  if (m === "check") return `<span class="pill blue">${esc(cur)}</span>`;
+  return `<span class="pill amber">USD</span>`;
+}
+
+function claimAddressFor(b, cfg) {
+  if (b.chain_match === "mismatch" || b.chain_match === "usd_only") return "";
+  if ((b.currency || "").toUpperCase() === "INR") return cfg.user_upi_id || "";
+  const match = String(b.payout_instructions || "").match(/\):\s*([A-Za-z0-9]{26,64})\b/);
+  return match ? match[1] : "";
 }
 
 function statusPill(status) {
   const map = {
-    working: ["amber", "AUTO-SOLVING &amp; IMPROVING..."],
-    ready_for_review: ["green", "AUTO-VERIFIED &amp; READY"],
+    working: ["amber", "SOLVING"],
+    ready_for_review: ["green", "READY"],
     submitted: ["violet", "SUBMITTED"],
     paid: ["green", "PAID"],
-    discovered: ["", "AUTO-QUEUED"],
+    discovered: ["", "OPEN"],
+    failed: ["rose", "FAILED"],
   };
   const [cls, label] = map[status] || ["", esc(status)];
   return `<span class="pill ${cls}">${label}</span>`;
 }
 
-function shortAddr(addr) {
-  if (!addr) return "Not set";
-  if (addr.length <= 16) return addr;
-  return `${addr.slice(0, 8)}...${addr.slice(-6)}`;
-}
-
 async function loadInlinePatch(agentId, boxEl) {
-  boxEl.textContent = "Loading verified solution.patch...";
+  boxEl.textContent = "Loading patch...";
   try {
     const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}/patch`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     boxEl.textContent = await res.text();
   } catch (err) {
-    boxEl.textContent = `Could not load patch: ${err.message}`;
+    boxEl.textContent = `Patch error: ${err.message}`;
   }
 }
 
 function renderWalletSummary(wt) {
   const el = document.getElementById("wallet-live-summary");
   if (!el) return;
-  if (!wt) {
-    el.textContent = "Waiting for on-chain sync...";
+  if (!wt || !wt.updated_at) {
+    el.textContent = "BTC · ETH · BSC · POL · SOL · TRX (click Sync)";
     return;
   }
-  const btc = wt.btc || {};
-  const eth = wt.ethereum || {};
-  const bsc = wt.bsc || {};
   const parts = [];
-  if (btc.ok) parts.push(`BTC Rx: ${btc.received_btc} (${btc.tx_count} tx)`);
-  if (eth.ok) parts.push(`ETH: ${eth.ETH} | ERC20 USDC: ${eth.USDC} | USDT: ${eth.USDT}`);
-  if (bsc.ok) parts.push(`BSC BNB: ${bsc.BNB} | USDC: ${bsc.USDC} | USDT: ${bsc.USDT}`);
-  el.textContent = parts.length ? parts.join(" • ") : "RPC sync pending...";
+  if (wt.btc?.ok) parts.push(`BTC ${wt.btc.received_btc}`);
+  if (wt.ethereum?.ok) parts.push(`ETH ${wt.ethereum.ETH} / USDC ${wt.ethereum.USDC}`);
+  if (wt.bsc?.ok) parts.push(`BSC USDC ${wt.bsc.USDC}`);
+  if (wt.polygon?.ok) parts.push(`POL USDC ${wt.polygon.USDC}`);
+  if (wt.solana?.ok) parts.push(`SOL ${wt.solana.SOL}`);
+  if (wt.tron?.ok) parts.push(`TRX ${wt.tron.TRX} / USDT ${wt.tron.USDT ?? 0}`);
+  el.textContent = parts.length ? parts.join(" · ") : "RPC sync pending";
+}
+
+function renderFailedAgents(agents, bountiesById) {
+  const failed = (agents || []).filter((a) => a.status === "failed");
+  if (!failed.length) return `<div class="panel muted-text">No failed agents.</div>`;
+  return failed
+    .map((ag) => {
+      const b = bountiesById[ag.bounty_id];
+      const href = safeUrl(b?.url);
+      return `
+        <article class="bounty-card failed">
+          <div class="card-top">
+            <div class="badges"><span class="pill rose">FAILED</span><span class="pill">${esc(ag.id)}</span></div>
+            <span class="repo-tag">${esc(String(ag.updated_at || "").replace("T", " ").slice(11, 19))} UTC</span>
+          </div>
+          <h2 class="card-title">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(ag.bounty_title)} ↗</a>` : esc(ag.bounty_title)}</h2>
+          <div class="warn-line">${esc((ag.error_text || "Error").slice(0, 140))}</div>
+          <div class="card-actions">
+            <span class="repo-tag"></span>
+            <button type="button" class="btn sm primary" data-solve-now="${esc(ag.bounty_id)}">Retry</button>
+          </div>
+        </article>
+      `;
+    })
+    .join("");
 }
 
 function render() {
   if (!state) return;
-  const { config, scanner, counts, bounties, agents, ledger, logs, wallet_tracker, model_leaderboard } = state;
+  const { config, scanner, counts, bounties, agents, ledger, logs, wallet_tracker, payment_alerts, best_model, model_leaderboard } = state;
 
+  // Payment arrival banner (only shown when real delta detected)
+  const alertBanner = document.getElementById("payment-alert-banner");
+  const alertText = document.getElementById("payment-alert-text");
+  if (alertBanner && alertText) {
+    const alerts = Array.isArray(payment_alerts) ? payment_alerts : [];
+    if (alerts.length > 0) {
+      alertText.innerHTML = alerts
+        .slice(0, 3)
+        .map((a) => `PAYMENT +${esc(a.delta)} ${esc(a.symbol)} (${esc(a.network)})`)
+        .join(" · ");
+      alertBanner.classList.remove("hidden");
+    } else {
+      alertBanner.classList.add("hidden");
+    }
+  }
+
+  // Top toggles
+  const active = scanner.auto_enabled && scanner.auto_spawn_enabled;
   const autoBtn = document.getElementById("btn-autopilot-toggle");
   const autoDot = document.getElementById("autopilot-dot");
   const autoText = document.getElementById("autopilot-text");
-  const active = scanner.auto_enabled && scanner.auto_spawn_enabled;
   if (scanner.scanning || scanner.solving_batch) {
     autoBtn.className = "pill blue clickable";
     autoDot.className = "dot pulse";
-    autoText.textContent = scanner.solving_batch ? "Auto-Improving Code..." : "Scanning & Syncing...";
+    autoText.textContent = scanner.solving_batch ? "Solving..." : "Scanning...";
   } else if (active) {
     autoBtn.className = "pill green clickable";
     autoDot.className = "dot pulse";
-    autoText.textContent = `Autopilot ON (${scanner.auto_spawned_count}/${scanner.auto_spawn_cap})`;
+    autoText.textContent = `Auto ON (${scanner.auto_spawned_count}/${scanner.auto_spawn_cap})`;
   } else {
     autoBtn.className = "pill clickable";
     autoDot.className = "dot paused";
-    autoText.textContent = "Autopilot PAUSED";
+    autoText.textContent = "Auto OFF";
   }
 
-  const upiText = config.user_upi_id || "Set in .env";
-  const evmAddr = config.coindcx_usdc_erc20 || config.coindcx_usdc_bsc || "";
-  const btcAddr = config.coindcx_btc_address || "";
+  const autoForkBtn = document.getElementById("btn-autofork-toggle");
+  const autoForkTxt = document.getElementById("autofork-text");
+  if (autoForkBtn && autoForkTxt) {
+    autoForkBtn.className = scanner.auto_prep_fork_enabled ? "pill violet clickable" : "pill clickable";
+    autoForkTxt.textContent = scanner.auto_prep_fork_enabled ? "Auto-Fork: ON" : "Auto-Fork: OFF";
+  }
 
-  document.getElementById("upi-pill").textContent = `UPI: ${upiText}`;
-  document.getElementById("coindcx-pill").textContent = config.coindcx_configured
-    ? `CoinDCX: ${shortAddr(evmAddr)}`
-    : "CoinDCX: Not Set";
-  document.getElementById("banner-upi").textContent = upiText;
-  document.getElementById("banner-evm").textContent = evmAddr || "Not set";
-  document.getElementById("banner-btc").textContent = btcAddr || "Not set";
+  const statusChip = document.getElementById("live-status-line");
+  if (statusChip) {
+    statusChip.textContent = scanner.solving_batch
+      ? "Solving batch"
+      : scanner.scanning
+      ? "Scanning"
+      : scanner.last_error
+      ? `Err: ${scanner.last_error.slice(0, 42)}`
+      : active
+      ? "Idle"
+      : "Paused";
+  }
+
   renderWalletSummary(wallet_tracker);
 
+  // KPIs
   document.getElementById("kpi-found").textContent = String(counts.total || 0);
-  document.getElementById("kpi-agents").textContent = String(counts.agents_total || 0);
   document.getElementById("kpi-ready").textContent = String(counts.solved || 0);
+  document.getElementById("kpi-agents").textContent = `${counts.agents_completed || 0} / ${counts.agents_failed || 0}`;
   document.getElementById("kpi-earned").textContent = `₹${Number(ledger.total_earnings_inr || 0).toLocaleString("en-IN")}`;
 
+  // Filter pills
+  const pillLabels = {
+    solved: `Ready (${counts.solved || 0})`,
+    all: `All (${counts.total || 0})`,
+    matched: `Crypto/INR (${counts.matched || 0})`,
+    working: `Solving (${counts.working || 0})`,
+    highwin: "High Win",
+    failed: `Failed (${counts.agents_failed || 0})`,
+  };
+  document.querySelectorAll(".filter-pill").forEach((pill) => {
+    const v = pill.dataset.view || "solved";
+    pill.textContent = pillLabels[v] || v;
+    pill.classList.toggle("active", v === activeView);
+  });
+
+  // Map best agent per bounty
   const agentByBounty = {};
   for (const ag of agents || []) {
-    if (!agentByBounty[ag.bounty_id]) agentByBounty[ag.bounty_id] = ag;
+    if (!agentByBounty[ag.bounty_id] || (ag.status === "completed" && agentByBounty[ag.bounty_id].status !== "completed")) {
+      agentByBounty[ag.bounty_id] = ag;
+    }
   }
+  const bountiesById = {};
+  for (const b of bounties || []) bountiesById[b.id] = b;
 
   const feed = document.getElementById("approval-feed");
-  const visible = (bounties || []).slice(0, 30);
-
-  if (!visible.length) {
-    feed.innerHTML = `<div class="panel muted-text">Scout 2.0 is scanning GitHub, Superteam Earn, HackerOne, Bugcrowd &amp; Devpost...</div>`;
+  if (activeView === "failed") {
+    feed.innerHTML = renderFailedAgents(agents, bountiesById);
   } else {
-    feed.innerHTML = visible
-      .map((b) => {
-        const ag = agentByBounty[b.id];
-        const cur = (b.currency || "USD").toUpperCase();
-        const claimAddr = claimAddressFor(b, config);
-        const noteCls =
-          b.chain_match === "mismatch"
-            ? "mismatch"
-            : b.chain_match === "matched"
-            ? "inr"
-            : "usdc";
-        const cardCls =
-          b.status === "ready_for_review" || b.status === "paid"
-            ? "ready"
-            : b.status === "working"
-            ? "working"
-            : "";
+    let filtered = bounties || [];
+    if (activeView === "solved") filtered = filtered.filter((b) => ["ready_for_review", "submitted", "paid"].includes(b.status));
+    else if (activeView === "working") filtered = filtered.filter((b) => b.status === "working");
+    else if (activeView === "matched") filtered = filtered.filter((b) => b.chain_match === "matched" || b.chain_match === "check");
+    else if (activeView === "highwin") filtered = filtered.filter((b) => Number(b.win_score || 0) >= 75);
 
-        const winScore = Number(b.win_score || 50);
-        const winCls = winScore >= 75 ? "green" : winScore >= 55 ? "blue" : "";
+    const visible = filtered.slice(0, 35);
+    if (!visible.length) {
+      feed.innerHTML = `<div class="panel muted-text">No items here. Switch filter or click <strong>Solve 2</strong>.</div>`;
+    } else {
+      feed.innerHTML = visible
+        .map((b) => {
+          const ag = agentByBounty[b.id];
+          const cur = (b.currency || "USD").toUpperCase();
+          const claimAddr = claimAddressFor(b, config);
+          const href = safeUrl(b.url);
+          const winScore = Number(b.win_score || 50);
+          const winCls = winScore >= 75 ? "green" : winScore >= 55 ? "blue" : "";
+          const score = Number(ag?.review_score || 0);
+          const isClaimed = String(b.competition_note || "").startsWith("ASSIGNED to @");
+          const acc = String(b.agent_access || "CHECK_RULES").toUpperCase();
+          const restricted = acc === "NO_AI_POLICY" || acc === "HUMAN_ONLY";
+          const cardCls =
+            b.status === "ready_for_review" || b.status === "paid"
+              ? "ready"
+              : b.status === "working"
+              ? "working"
+              : "";
 
-        const agentInfo = ag
-          ? `Specialist: <strong>${esc(ag.agent_name)}</strong> (<code>agents/${esc(ag.id)}/</code> &bull; ${(ag.files_created || []).length} files via ${esc(ag.provider_route || "AI")}) &mdash; ${esc(ag.summary || "")}`
-          : `Auto-Queued &bull; ${esc(b.company || b.source)} &bull; ${esc(b.competition_note || "")}`;
+          const warnBits = [];
+          if (b.chain_match === "mismatch") warnBits.push(`Chain mismatch: ${b.network}`);
+          if (isClaimed) warnBits.push(b.competition_note);
+          if (restricted) warnBits.push(`${acc.replace("_", " ")} — manual check required`);
+          if (ag && ag.status === "completed" && !ag.syntax_ok) warnBits.push("Syntax / security check failed");
+          const warnHtml = warnBits.length ? `<div class="warn-line">${esc(warnBits.join(" · "))}</div>` : "";
 
-        const score = Number(ag?.review_score || 0);
-        const criticCls = score >= 80 ? "green" : score >= 70 ? "amber" : "rose";
-        const criticLabel = score < 70 ? `Critic ${score}/100 — NEEDS FIX` : `Critic ${score}/100`;
-        const hist = Array.isArray(ag?.improvement_history) ? ag.improvement_history : [];
-        const histTxt = hist.length > 1 ? hist.map((h) => `R${h.round}:${h.critic_score}`).join(" → ") : "";
+          let actionsHtml = "";
+          let patchBoxHtml = "";
+          if (ag && ag.status === "completed") {
+            const isOpen = openPatches.has(ag.id);
+            const prAllowed = Boolean(ag.repo_cloned && ag.syntax_ok && score >= 70 && !restricted);
+            const prUrl = safeUrl(ag.pr_compare_url);
+            const primaryBtn = prUrl
+              ? `<a class="btn sm emerald" href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">Create PR ↗</a>`
+              : prAllowed
+              ? `<button type="button" class="btn sm emerald" data-oneclick-pr="${esc(ag.id)}">1-Click PR &amp; Claim</button>`
+              : ag.repo_cloned
+              ? `<button type="button" class="btn sm" disabled>Blocked</button>`
+              : `<button type="button" class="btn sm primary" data-copy-claim="${esc(ag.id)}">Copy Claim</button>`;
 
-        const auditStrip =
-          ag && ag.status === "completed"
-            ? `
-            <div class="audit-strip">
-              <span class="pill ${criticCls}">${criticLabel}</span>
-              <span class="pill ${ag.syntax_ok ? "green" : "rose"}">${ag.syntax_ok ? "Syntax OK" : "Syntax Warning"}</span>
-              ${histTxt ? `<span class="pill violet">Auto-Improved (${esc(histTxt)})</span>` : ""}
-              ${ag.repo_cloned ? `<span class="pill blue">Real Repo Patch</span>` : ""}
-              <span>${esc(ag.review_notes || "")}</span>
-            </div>
-          `
-            : "";
-
-        let barHtml = "";
-        let inlinePatchHtml = "";
-        if (ag && ag.status === "completed") {
-          const isOpen = openPatches.has(ag.id);
-          const prAllowed = Boolean(ag.repo_cloned && ag.syntax_ok && score >= 70);
-          const prBtn = ag.pr_compare_url
-            ? `<a class="btn sm violet" href="${esc(ag.pr_compare_url)}" target="_blank" rel="noopener noreferrer">Open Pre-Filled GitHub PR ↗</a>`
-            : prAllowed
-            ? `<button type="button" class="btn sm primary" data-prep-pr="${esc(ag.id)}">Fork &amp; Push Branch (PR)</button>`
-            : ag.repo_cloned
-            ? `<button type="button" class="btn sm" disabled title="Quality gate: Critic score must be >= 70 and syntax OK">PR Blocked (Low Score)</button>`
-            : "";
-
-          barHtml = `
-            <div class="approval-bar">
-              <span class="muted-text"><strong>Auto-Packaged:</strong> Patch, syntax &amp; Critic audit completed automatically.</span>
-              <div class="approval-actions">
-                <button type="button" class="btn sm" data-toggle-patch="${esc(ag.id)}">${isOpen ? "Hide Patch" : "Inspect Patch"}</button>
-                <a class="btn sm emerald" href="/api/agents/${esc(ag.id)}/zip" target="_blank" rel="noopener noreferrer">ZIP</a>
-                ${prBtn}
-                ${
-                  claimAddr
-                    ? `<button type="button" class="btn sm" data-copy-addr="${esc(claimAddr)}" data-copy-cur="${esc(cur)}" data-copy-net="${esc(b.network || "")}">Copy ${esc(cur)}</button>`
-                    : ""
-                }
-                ${b.url ? `<a class="btn sm" href="${esc(b.url)}" target="_blank" rel="noopener noreferrer">Bounty ↗</a>` : ""}
-                ${
-                  cur === "INR"
-                    ? `<a class="btn sm amber" href="/api/bounties/${esc(b.id)}/invoice" target="_blank" rel="noopener noreferrer">UPI QR</a>`
-                    : ""
-                }
-                <button type="button" class="btn sm" data-paid-id="${esc(b.id)}">Earned ₹</button>
+            actionsHtml = `
+              <div class="card-actions">
+                <span class="repo-tag">${esc(b.company || b.source)} · ${score}/100</span>
+                <div class="action-group">
+                  ${primaryBtn}
+                  <button type="button" class="btn sm" data-toggle-patch="${esc(ag.id)}">${isOpen ? "Hide" : "Patch"}</button>
+                  <a class="btn sm" href="/api/agents/${esc(ag.id)}/zip" target="_blank" rel="noopener noreferrer">ZIP</a>
+                  ${claimAddr ? `<button type="button" class="btn sm" data-copy-addr="${esc(claimAddr)}" data-copy-cur="${esc(cur)}">Copy ${esc(cur)}</button>` : ""}
+                  ${cur === "INR" ? `<a class="btn sm amber" href="/api/bounties/${esc(b.id)}/invoice" target="_blank" rel="noopener noreferrer">QR</a>` : ""}
+                  <button type="button" class="btn sm" data-paid-id="${esc(b.id)}">Paid ₹</button>
+                </div>
               </div>
-            </div>
-          `;
-          inlinePatchHtml = `<pre id="patch-box-${esc(ag.id)}" class="inline-patch ${isOpen ? "" : "hidden"}">Loading patch...</pre>`;
-        } else if (b.status === "working" || (ag && ag.status !== "failed")) {
-          barHtml = `
-            <div class="approval-bar">
-              <span class="muted-text">Autonomous loop active: Clone &rarr; Code &rarr; Verify (Py/JS/TS/CSS/HTML) &rarr; Critic &rarr; Up to 3 Auto-Improve Rounds...</span>
-            </div>
-          `;
-        } else {
-          barHtml = `
-            <div class="approval-bar">
-              <span class="muted-text">${esc(b.competition_note || "Queued for Autopilot.")}</span>
-              <div class="approval-actions">
-                ${b.url ? `<a class="btn sm" href="${esc(b.url)}" target="_blank" rel="noopener noreferrer">Preview ↗</a>` : ""}
-                <button type="button" class="btn sm primary" data-solve-now="${esc(b.id)}">Run Auto-Solver Now</button>
+            `;
+            patchBoxHtml = `<pre id="patch-box-${esc(ag.id)}" class="inline-patch ${isOpen ? "" : "hidden"}">Loading...</pre>`;
+          } else if (b.status === "working") {
+            actionsHtml = `
+              <div class="card-actions">
+                <span class="repo-tag">${esc(b.company || b.source)} · running</span>
               </div>
-            </div>
-          `;
-        }
+            `;
+          } else {
+            actionsHtml = `
+              <div class="card-actions">
+                <span class="repo-tag">${esc(b.company || b.source)}</span>
+                <div class="action-group">
+                  <button type="button" class="btn sm primary" data-solve-now="${esc(b.id)}">${ag?.status === "failed" ? "Retry" : "Solve"}</button>
+                  ${href ? `<a class="btn sm" href="${esc(href)}" target="_blank" rel="noopener noreferrer">Open ↗</a>` : ""}
+                </div>
+              </div>
+            `;
+          }
 
-        return `
-          <article class="bounty-card ${cardCls}">
-            <div class="card-top">
-              <div class="approval-actions">
-                ${currencyBadge(b)}
-                <span class="pill green">${esc(b.budget_text || "Paid Bounty")}</span>
-                <span class="pill ${winCls}">Win ${winScore}%</span>
+          return `
+            <article class="bounty-card ${cardCls}">
+              <div class="card-top">
+                <div class="badges">
+                  ${currencyBadge(b)}
+                  <span class="pill green">${esc(b.budget_text || "Paid")}</span>
+                  <span class="pill ${winCls}">Win ${winScore}%</span>
+                  ${isClaimed ? `<span class="pill rose">CLAIMED</span>` : ""}
+                  ${restricted ? `<span class="pill amber">${esc(acc.replace("_", " "))}</span>` : ""}
+                  ${ag?.status === "completed" && ag.syntax_ok && score >= 70 && !restricted ? `<span class="pill green">SAFE</span>` : ""}
+                </div>
                 ${statusPill(b.status)}
               </div>
-              <span class="muted-text">${esc(b.category || b.source)}</span>
-            </div>
-            <h2 class="card-title">${esc(b.title)}</h2>
-            <div class="card-sub">${agentInfo}</div>
-            ${auditStrip}
-            <div class="payout-note ${noteCls}">${esc(b.payout_instructions || "")}</div>
-            ${barHtml}
-            ${inlinePatchHtml}
-          </article>
-        `;
-      })
-      .join("");
-
-    openPatches.forEach((agId) => {
-      const box = document.getElementById(`patch-box-${agId}`);
-      if (box) loadInlinePatch(agId, box);
-    });
-
-    feed.querySelectorAll("[data-toggle-patch]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const agId = btn.dataset.togglePatch || "";
-        const box = document.getElementById(`patch-box-${agId}`);
-        if (!box) return;
-        if (openPatches.has(agId)) {
-          openPatches.delete(agId);
-          box.classList.add("hidden");
-          btn.textContent = "Inspect Patch";
-        } else {
-          openPatches.add(agId);
-          box.classList.remove("hidden");
-          btn.textContent = "Hide Patch";
-          loadInlinePatch(agId, box);
-        }
-      });
-    });
-
-    feed.querySelectorAll("[data-prep-pr]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const agId = btn.dataset.prepPr || "";
-        btn.disabled = true;
-        btn.textContent = "Forking & Pushing Branch...";
-        try {
-          const res = await api(`/api/agents/${encodeURIComponent(agId)}/prepare-pr`, { method: "POST" });
-          toast(`Branch '${res.branch}' pushed to ${res.fork}! Opening PR preview...`, 5000);
-          window.open(res.pr_compare_url, "_blank", "noopener,noreferrer");
-          await refresh();
-        } catch (err) {
-          toast(`PR prep error: ${err.message}`, 5500);
-          btn.disabled = false;
-          btn.textContent = "Fork & Push Branch (PR)";
-        }
-      });
-    });
-
-    feed.querySelectorAll("[data-solve-now]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const id = btn.dataset.solveNow || "";
-        btn.disabled = true;
-        btn.textContent = "Cloning & Auto-Improving...";
-        try {
-          const res = await api(`/api/agents/spawn/${encodeURIComponent(id)}`, {
-            method: "POST",
-            body: JSON.stringify({ task_mode: "unrestricted", provider_override: "auto" }),
-          });
-          toast(`${res.agent.agent_name} done in ${res.rounds_run} round(s) • Critic ${res.critic.score}/100`);
-          await refresh();
-        } catch (err) {
-          toast(`Error: ${err.message}`, 4500);
-          btn.disabled = false;
-          btn.textContent = "Run Auto-Solver Now";
-        }
-      });
-    });
-
-    feed.querySelectorAll("[data-copy-addr]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const addr = btn.dataset.copyAddr || "";
-        const cur = btn.dataset.copyCur || "";
-        const net = btn.dataset.copyNet || "";
-        await navigator.clipboard.writeText(addr);
-        toast(`Copied ${cur} (${net || "verify network"}) address!`, 3800);
-      });
-    });
-
-    feed.querySelectorAll("[data-paid-id]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const raw = prompt("Enter confirmed earned amount in INR (₹):", "1000");
-        if (!raw) return;
-        const amt = Number(raw);
-        if (!Number.isFinite(amt) || amt <= 0) return toast("Enter a valid ₹ amount.");
-        await api(`/api/bounties/${encodeURIComponent(btn.dataset.paidId || "")}/status`, {
-          method: "POST",
-          body: JSON.stringify({ status: "paid", paid_amount_inr: amt }),
-        });
-        toast(`Recorded ₹${amt.toLocaleString("en-IN")} earned!`);
-        await refresh();
-      });
-    });
+              <h2 class="card-title">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(b.title)} ↗</a>` : esc(b.title)}</h2>
+              ${warnHtml}
+              ${actionsHtml}
+              ${patchBoxHtml}
+            </article>
+          `;
+        })
+        .join("");
+    }
   }
+
+  // Re-open active patch viewers
+  openPatches.forEach((agId) => {
+    const box = document.getElementById(`patch-box-${agId}`);
+    if (box) loadInlinePatch(agId, box);
+  });
+
+  // Dynamic handlers
+  feed.querySelectorAll("[data-toggle-patch]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const agId = btn.dataset.togglePatch || "";
+      const box = document.getElementById(`patch-box-${agId}`);
+      if (!box) return;
+      if (openPatches.has(agId)) {
+        openPatches.delete(agId);
+        box.classList.add("hidden");
+        btn.textContent = "Patch";
+      } else {
+        openPatches.add(agId);
+        box.classList.remove("hidden");
+        btn.textContent = "Hide";
+        loadInlinePatch(agId, box);
+      }
+    });
+  });
+
+  feed.querySelectorAll("[data-oneclick-pr]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const agId = btn.dataset.oneclickPr || "";
+      btn.disabled = true;
+      btn.textContent = "Preparing...";
+      try {
+        const res = await api(`/api/agents/${encodeURIComponent(agId)}/prepare-pr`, { method: "POST" });
+        if (res.claim_message) {
+          await navigator.clipboard.writeText(res.claim_message).catch(() => {});
+        }
+        const prHref = safeUrl(res.pr_compare_url);
+        if (prHref) window.open(prHref, "_blank", "noopener,noreferrer");
+        toast("Pushed branch + copied claim text. Click 'Create pull request' on GitHub.", 5000);
+        await refresh();
+      } catch (err) {
+        toast(`Blocked: ${err.message}`, 5500);
+        btn.disabled = false;
+        btn.textContent = "1-Click PR & Claim";
+      }
+    });
+  });
+
+  feed.querySelectorAll("[data-copy-claim]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        const res = await fetch(`/api/agents/${encodeURIComponent(btn.dataset.copyClaim || "")}/claim-message`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        await copyText(await res.text(), "Claim message");
+      } catch (err) {
+        toast(`Error: ${err.message}`);
+      }
+    });
+  });
+
+  feed.querySelectorAll("[data-solve-now]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      btn.textContent = "Running...";
+      try {
+        const res = await api(`/api/agents/spawn/${encodeURIComponent(btn.dataset.solveNow || "")}`, {
+          method: "POST",
+          body: JSON.stringify({ task_mode: "unrestricted", provider_override: "auto" }),
+        });
+        toast(res.skipped ? `Skipped: ${res.reason}` : `Done · Critic ${res.critic?.score ?? 0}/100`);
+        await refresh();
+      } catch (err) {
+        toast(`Error: ${err.message}`, 4500);
+        btn.disabled = false;
+        btn.textContent = "Retry";
+      }
+    });
+  });
+
+  feed.querySelectorAll("[data-copy-addr]").forEach((btn) => {
+    btn.addEventListener("click", () => copyText(btn.dataset.copyAddr || "", btn.dataset.copyCur || "address"));
+  });
+
+  feed.querySelectorAll("[data-paid-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const raw = prompt("Confirmed payout in INR (₹):", "1000");
+      if (!raw) return;
+      const amt = Number(raw);
+      if (!Number.isFinite(amt) || amt <= 0) return toast("Invalid amount");
+      await api(`/api/bounties/${encodeURIComponent(btn.dataset.paidId || "")}/status`, {
+        method: "POST",
+        body: JSON.stringify({ status: "paid", paid_amount_inr: amt }),
+      });
+      toast(`Saved ₹${amt.toLocaleString("en-IN")}`);
+      await refresh();
+    });
+  });
+
+  // Collapsible logs & leaderboard
+  document.getElementById("log-count").textContent = String((logs || []).length);
+  document.getElementById("best-model-line").textContent = best_model?.model
+    ? `Best: ${best_model.provider}/${best_model.model} (${best_model.avg_score}/100)`
+    : "Best: —";
+  const extras = Array.isArray(config.extra_networks) ? config.extra_networks : [];
+  document.getElementById("extra-nets-line").textContent = extras.length ? `Active: ${extras.join(", ")}` : "Active: —";
+
+  document.getElementById("log-list").innerHTML = (logs || [])
+    .slice(0, 40)
+    .map(
+      (l) => `<div class="log-row ${esc(l.level)}">[${esc(l.created_at.replace("T", " ").slice(11, 19))}] ${esc(l.message)}</div>`
+    )
+    .join("");
 
   const lbBox = document.getElementById("leaderboard-box");
   if (lbBox) {
     const lb = model_leaderboard || [];
-    lbBox.innerHTML = lb.length
-      ? lb
-          .map(
-            (m) => `
-          <div class="lb-card">
-            <div class="lb-model">${esc(m.provider)}/${esc(m.model)}</div>
-            <div class="muted-text">Avg Critic: <strong>${m.avg_score}/100</strong> &bull; Syntax: ${m.syntax_pass_pct}% &bull; ${m.runs} run(s)</div>
-          </div>
-        `
-          )
-          .join("")
-      : `<div class="muted-text">Model telemetry populates automatically after the first agent run.</div>`;
+    lbBox.innerHTML = lb
+      .map(
+        (m) => `
+        <div class="lb-card">
+          <div class="lb-model">${esc(m.provider)}/${esc(m.model)}</div>
+          <div class="muted-text">${m.avg_score}/100 · ${m.syntax_pass_pct}% syntax · ${m.runs}x</div>
+        </div>
+      `
+      )
+      .join("");
   }
-
-  document.getElementById("log-count").textContent = String((logs || []).length);
-  document.getElementById("log-list").innerHTML = (logs || [])
-    .map(
-      (l) => `
-      <div class="log-row ${esc(l.level)}">
-        [${esc(l.created_at.replace("T", " ").slice(11, 19))}] [${esc(l.source)}] ${esc(l.message)}
-      </div>
-    `
-    )
-    .join("");
 }
 
 async function refresh() {
+  const errEl = document.getElementById("conn-error");
   try {
     state = await api("/api/state");
+    errEl?.classList.add("hidden");
     render();
   } catch (err) {
-    console.error(err);
+    if (errEl) {
+      errEl.textContent = `Server offline (${err.message}). Run: python run.py`;
+      errEl.classList.remove("hidden");
+    }
   }
 }
+
+document.querySelectorAll(".filter-pill").forEach((pill) => {
+  pill.addEventListener("click", () => {
+    activeView = pill.dataset.view || "solved";
+    render();
+  });
+});
+
+document.getElementById("btn-toggle-logs")?.addEventListener("click", () => {
+  showFullLogs = !showFullLogs;
+  document.getElementById("full-log-panel")?.classList.toggle("hidden", !showFullLogs);
+});
+
+document.getElementById("btn-copy-upi")?.addEventListener("click", () => copyText(state?.config?.user_upi_id || "", "UPI"));
+document.getElementById("btn-copy-evm")?.addEventListener("click", () => {
+  const c = state?.config || {};
+  copyText(c.coindcx_usdc_erc20 || c.coindcx_usdc_bsc || "", "EVM address");
+});
+document.getElementById("btn-copy-btc")?.addEventListener("click", () => copyText(state?.config?.coindcx_btc_address || "", "BTC address"));
 
 document.getElementById("btn-autopilot-toggle")?.addEventListener("click", async () => {
   const next = !(state?.scanner?.auto_enabled && state?.scanner?.auto_spawn_enabled);
@@ -405,9 +502,21 @@ document.getElementById("btn-autopilot-toggle")?.addEventListener("click", async
   await refresh();
 });
 
+document.getElementById("btn-autofork-toggle")?.addEventListener("click", async () => {
+  const next = !state?.scanner?.auto_prep_fork_enabled;
+  await api("/api/agents/auto-fork/toggle", { method: "POST", body: JSON.stringify({ enabled: next }) });
+  toast(next ? "Auto-Fork ON (own fork, >=85)" : "Auto-Fork OFF");
+  await refresh();
+});
+
 document.getElementById("btn-next-batch")?.addEventListener("click", async () => {
   await api("/api/autopilot/run-batch", { method: "POST" });
-  toast("Autopilot solving & self-improving next 2 bounties!");
+  toast("Solving next 2...");
+  await refresh();
+});
+
+document.getElementById("btn-dismiss-alerts")?.addEventListener("click", async () => {
+  await api("/api/alerts/dismiss", { method: "POST" });
   await refresh();
 });
 
@@ -417,21 +526,21 @@ document.getElementById("btn-sync-tracker")?.addEventListener("click", async (e)
   btn.textContent = "Syncing...";
   try {
     const res = await api("/api/tracker/sync", { method: "POST" });
-    toast(`Synced ${res.upstream.checked} bounties (${res.upstream.closed_archived} closed archived) + live BTC/ETH/BSC RPCs!`);
+    toast(`Synced ${res.upstream.checked} · ${res.upstream.closed_archived} closed · ${res.upstream.assigned_detected || 0} claimed`);
     await refresh();
   } catch (err) {
-    toast(`Sync error: ${err.message}`, 4000);
+    toast(`Sync error: ${err.message}`);
   } finally {
     btn.disabled = false;
-    btn.textContent = "Sync Trackers";
+    btn.textContent = "Sync";
   }
 });
 
 document.getElementById("btn-stop-server")?.addEventListener("click", async () => {
-  if (!confirm("Stop Earn Autopilot server?")) return;
+  if (!confirm("Stop Earn Autopilot?")) return;
   await api("/api/server/shutdown", { method: "POST" });
-  toast("Server stopped cleanly.", 5000);
+  toast("Server stopped");
 });
 
 refresh();
-setInterval(refresh, 10000);
+setInterval(refresh, 8000);

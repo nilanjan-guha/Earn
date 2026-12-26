@@ -114,6 +114,41 @@ def quick_scam_check(title: str, description: str) -> tuple[str, str]:
     return ("low", "")
 
 
+NO_AI_PATTERNS = (
+    "no ai",
+    "no llm",
+    "no automated pr",
+    "no bots",
+    "ai-generated pull request",
+    "ai generated pr",
+    "do not use ai",
+    "human only",
+    "human-only",
+)
+AGENT_OK_PATTERNS = (
+    "agents welcome",
+    "agent-friendly",
+    "agent friendly",
+    "ai agents welcome",
+    "bot submissions allowed",
+    "open to ai agents",
+)
+
+
+def detect_agent_access(source: str, title: str, description: str, raw_access: str = "") -> str:
+    raw = (raw_access or "").upper().strip()
+    if raw in {"HUMAN_ONLY", "AGENT_ALLOWED", "AGENT_ONLY", "NO_AI_POLICY"}:
+        return raw
+    blob = f"{title} {description}".lower()
+    if any(p in blob for p in NO_AI_PATTERNS):
+        return "NO_AI_POLICY"
+    if any(p in blob for p in AGENT_OK_PATTERNS):
+        return "AGENT_ALLOWED"
+    if source == "bug_bounty":
+        return "HUMAN_ONLY"
+    return "CHECK_RULES"
+
+
 def compute_skill_fit(title: str, tags: list[str], description: str, skills: list[str]) -> int:
     if not skills:
         return 65
@@ -163,6 +198,19 @@ def _format_age(age_hours: float | None) -> str:
     return f"{int(age_hours / 24)}d ago"
 
 
+NOISE_TITLE_PATTERNS = (
+    "[bounty proposal]",
+    "bounty proposal",
+    "proposal:",
+    "[proposal]",
+    "[payout]",
+    "ops digest",
+    "[bounty claim]",
+    "digest —",
+)
+ZERO_REWARD_RE = re.compile(r"^0+(?:\.0+)?\s*(?:usd|usdc|usdt|sol|btc|eth|inr)?$", re.IGNORECASE)
+
+
 def detect_currency_network_and_payout(
     budget_text: str,
     title: str,
@@ -177,9 +225,11 @@ def detect_currency_network_and_payout(
     eth_addr = cfg["coindcx_eth_erc20"]
     btc_addr = cfg["coindcx_btc_address"]
 
-    blob = f"{budget_text} {title} {description[:900]}".lower()
+    header_blob = f"{budget_text} {title}".lower()
+    blob = f"{budget_text} {title} {description[:600]}".lower()
 
-    if re.search(r"(?:₹|\binr\b|\brs\.?\s*\d|\brupees?\b|\bupi\b)", blob):
+    # Check INR / UPI strictly in reward/title (prevents freelancer USD pitches mentioning "UPI/bank" from misclassifying)
+    if re.search(r"(?:₹|\binr\b|\brs\.?\s*\d|\brupees?\b|\bupi\b)", header_blob):
         return {
             "currency": "INR",
             "network": "Direct UPI",
@@ -276,7 +326,9 @@ def detect_currency_network_and_payout(
             "payout_instructions": "CHAIN NOTICE (SOL on Solana): Use your CoinDCX SOL (Solana network) deposit address or Phantom wallet.",
         }
 
-    if re.search(r"\bbtc\b|\bbitcoin\b", blob):
+    if re.search(r"\bbtc\b|\bbitcoin\b", header_blob) or (
+        re.search(r"\b(?:paid in|reward:|bounty:)\s*(?:[\d.]+\s*)?(?:btc|bitcoin)\b", blob)
+    ):
         if "lightning" in blob:
             return {
                 "currency": "BTC",
@@ -291,7 +343,7 @@ def detect_currency_network_and_payout(
             "payout_instructions": f"COINDCX CHAIN MATCHED (BTC Mainnet): {btc_addr}. Ready to claim!",
         }
 
-    if re.search(r"\beth\b|\bethereum\b", blob) and ("bounty" in blob or "reward" in blob or "prize" in blob):
+    if re.search(r"\beth\b|\bethereum\b", header_blob) and ("bounty" in header_blob or "reward" in header_blob or "prize" in header_blob):
         if unsupported_hit and not supported_hit:
             return {
                 "currency": "ETH",
@@ -428,6 +480,9 @@ async def _fetch_github_bounties(client: httpx.AsyncClient, skills: list[str]) -
             seen_urls.add(html_url)
 
             title = (item.get("title") or "").strip()
+            title_low = title.lower()
+            if any(p in title_low for p in NOISE_TITLE_PATTERNS) or title_low.endswith(" proposal"):
+                continue
             body = strip_html(item.get("body") or "")
             labels = [l.get("name", "") for l in (item.get("labels") or []) if l.get("name")]
             if any(l.lower() in {"claimed", "paid", "completed", "won"} for l in labels):
@@ -436,14 +491,20 @@ async def _fetch_github_bounties(client: httpx.AsyncClient, skills: list[str]) -
             repo_url = item.get("repository_url", "")
             repo_name = "/".join(repo_url.rstrip("/").split("/")[-2:]) if repo_url else "GitHub Repo"
             reward = _extract_reward(f"{title} {' '.join(labels)} {body[:800]}", "Open Code Bounty")
+            if ZERO_REWARD_RE.match(reward.strip()):
+                continue
             scam_risk, scam_notes = quick_scam_check(title, body)
             fit = compute_skill_fit(title, labels + ["github", "bounty"], body, skills)
             pay = detect_currency_network_and_payout(reward, title, body, "github_bounty")
             comments_cnt = int(item.get("comments") or 0)
+            assignees = [a.get("login", "") for a in (item.get("assignees") or []) if a.get("login")]
             pub_ts = item.get("created_at") or item.get("updated_at") or ""
             win_score, comp_note = compute_winnability(
                 fit, pay["chain_match"], comments_cnt, reward, "github_bounty", len(body) > 180, pub_ts
             )
+            if assignees:
+                win_score = max(10, win_score - 35)
+                comp_note = f"ASSIGNED to @{assignees[0]} — likely claimed ({comp_note})"
             bounties.append(
                 {
                     "id": make_job_id("ghbounty", html_url),
@@ -461,6 +522,7 @@ async def _fetch_github_bounties(client: httpx.AsyncClient, skills: list[str]) -
                     "competition_note": comp_note,
                     "scam_risk": scam_risk,
                     "scam_notes": scam_notes,
+                    "agent_access": detect_agent_access("github_bounty", title, body),
                     **pay,
                 }
             )
@@ -490,10 +552,11 @@ async def _fetch_superteam_bounties(client: httpx.AsyncClient, skills: list[str]
         sub_count = int((it.get("_count") or {}).get("Submission") or 0)
         deadline = (it.get("deadline") or "")[:10]
         url = f"https://earn.superteam.fun/listings/{it.get('type', 'bounty')}/{slug}/"
+        raw_access = str(it.get("agentAccess") or "").strip()
         desc = (
             f"Open Crypto Bounty on Superteam Earn hosted by {sponsor}.\n"
             f"Reward: {reward} | Deadline: {deadline or 'Open'} | Existing Submissions: {sub_count}.\n"
-            f"Category: {it.get('type', 'bounty')} | Agent Access: {it.get('agentAccess', 'standard')}."
+            f"Category: {it.get('type', 'bounty')} | Agent Access: {raw_access or 'standard'}."
         )
         fit = compute_skill_fit(title, [token, "crypto", "writing", "coding"], desc, skills)
         pay = detect_currency_network_and_payout(reward, title, desc, "superteam_bounty")
@@ -515,6 +578,7 @@ async def _fetch_superteam_bounties(client: httpx.AsyncClient, skills: list[str]
                 "competition_note": comp_note,
                 "scam_risk": "low",
                 "scam_notes": "",
+                "agent_access": detect_agent_access("superteam_bounty", title, desc, raw_access),
                 **pay,
             }
         )

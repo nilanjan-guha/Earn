@@ -8,12 +8,12 @@ from typing import Any
 import httpx
 
 from app.config import get_runtime_config
-from app.db import list_jobs, log_event, update_job
+from app.db import list_jobs, log_event, record_wallet_balance_and_detect_delta, update_job
 from app.scanner import compute_winnability
 
 GH_ISSUE_RE = re.compile(r"https?://github\.com/([a-zA-Z0-9._\-]+)/([a-zA-Z0-9._\-]+)/issues/(\d+)")
 
-# Official ERC-20 / BEP-20 token contract addresses for read-only balanceOf tracking
+# Official ERC-20 / BEP-20 / Polygon token contract addresses for read-only balanceOf tracking
 TOKEN_CONTRACTS = {
     "ethereum": {
         "rpc": "https://ethereum-rpc.publicnode.com",
@@ -29,6 +29,15 @@ TOKEN_CONTRACTS = {
         "tokens": {
             "USDC": ("0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", 18),
             "USDT": ("0x55d398326f99059fF775485246999027B3197955", 18),
+        },
+    },
+    "polygon": {
+        "rpc": "https://polygon-bor-rpc.publicnode.com",
+        "native": "POL",
+        "tokens": {
+            "USDC": ("0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", 6),
+            "USDC.e": ("0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174", 6),
+            "USDT": ("0xc2132D05D31c914a87C6611C10748AEb04B58e8F", 6),
         },
     },
 }
@@ -51,10 +60,60 @@ async def _eth_rpc(client: httpx.AsyncClient, rpc_url: str, method: str, params:
     return str(resp.json().get("result") or "0x0")
 
 
+TRON_USDT_CONTRACT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
+_B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def _tron_b58_to_param_hex(addr: str) -> str:
+    """Decode TRON Base58Check address to 64-char ABI-encoded hex parameter (no extra deps)."""
+    num = 0
+    for ch in addr.strip():
+        idx = _B58_ALPHABET.find(ch)
+        if idx < 0:
+            return ""
+        num = num * 58 + idx
+    raw = num.to_bytes(25, byteorder="big")
+    if len(raw) != 25 or raw[0] != 0x41:
+        return ""
+    return raw[1:21].hex().rjust(64, "0")
+
+
+def get_cached_wallet_tracker() -> dict[str, Any]:
+    """Non-blocking read of the last wallet tracker snapshot for fast /api/state responses."""
+    if _wallet_cache:
+        return _wallet_cache
+    cfg = get_runtime_config()
+    evm_addr = (cfg["coindcx_eth_erc20"] or cfg["coindcx_usdc_erc20"] or cfg["coindcx_usdc_bsc"]).strip()
+    btc_addr = (cfg["coindcx_btc_address"] or "").strip()
+    extra_addrs = cfg.get("extra_addresses") or {}
+    sol_addr = extra_addrs.get(("SOL", "Solana")) or extra_addrs.get(("USDC", "Solana")) or ""
+    tron_addr = extra_addrs.get(("USDT", "TRON TRC-20")) or ""
+    return {
+        "updated_at": 0,
+        "btc": {"address": btc_addr, "ok": False, "received_btc": 0.0, "balance_btc": 0.0, "tx_count": 0},
+        "ethereum": {"address": evm_addr, "ok": False, "ETH": 0.0, "USDC": 0.0, "USDT": 0.0},
+        "bsc": {"address": evm_addr, "ok": False, "BNB": 0.0, "USDC": 0.0, "USDT": 0.0},
+        "polygon": {"address": evm_addr, "ok": False, "POL": 0.0, "USDC": 0.0, "USDC.e": 0.0, "USDT": 0.0},
+        "solana": {"address": sol_addr, "ok": False, "SOL": 0.0},
+        "tron": {"address": tron_addr, "ok": False, "TRX": 0.0, "USDT": 0.0},
+        "upi_id": cfg["user_upi_id"],
+    }
+
+
+def _check_delta(network: str, symbol: str, value: float, address: str) -> None:
+    delta = record_wallet_balance_and_detect_delta(network, symbol, value, address)
+    if delta > 0:
+        log_event(
+            f"PAYMENT DETECTED! +{delta} {symbol} arrived on {network} ({address[:8]}...{address[-4:]})!",
+            level="success",
+            source="payout",
+        )
+
+
 async def fetch_wallet_tracker(force: bool = False) -> dict[str, Any]:
     """
     Read-only public blockchain tracker for the user's saved CoinDCX deposit addresses.
-    Never touches private keys; purely tracks live on-chain balance & BTC received totals.
+    Detects incoming payment deltas persistently against SQLite baselines across BTC, ETH, BSC, Polygon, SOL, and TRX.
     """
     global _wallet_cache, _wallet_cache_ts
     if not force and _wallet_cache and (time.time() - _wallet_cache_ts) < 120:
@@ -63,16 +122,22 @@ async def fetch_wallet_tracker(force: bool = False) -> dict[str, Any]:
     cfg = get_runtime_config()
     evm_addr = (cfg["coindcx_eth_erc20"] or cfg["coindcx_usdc_erc20"] or cfg["coindcx_usdc_bsc"]).strip()
     btc_addr = (cfg["coindcx_btc_address"] or "").strip()
+    extra_addrs = cfg.get("extra_addresses") or {}
+    sol_addr = extra_addrs.get(("SOL", "Solana")) or extra_addrs.get(("USDC", "Solana")) or ""
+    tron_addr = extra_addrs.get(("USDT", "TRON TRC-20")) or ""
 
     snapshot: dict[str, Any] = {
         "updated_at": int(time.time()),
         "btc": {"address": btc_addr, "ok": False, "received_btc": 0.0, "balance_btc": 0.0, "tx_count": 0},
         "ethereum": {"address": evm_addr, "ok": False, "ETH": 0.0, "USDC": 0.0, "USDT": 0.0},
         "bsc": {"address": evm_addr, "ok": False, "BNB": 0.0, "USDC": 0.0, "USDT": 0.0},
+        "polygon": {"address": evm_addr, "ok": False, "POL": 0.0, "USDC": 0.0, "USDC.e": 0.0, "USDT": 0.0},
+        "solana": {"address": sol_addr, "ok": False, "SOL": 0.0},
+        "tron": {"address": tron_addr, "ok": False, "TRX": 0.0, "USDT": 0.0},
         "upi_id": cfg["user_upi_id"],
     }
 
-    async with httpx.AsyncClient(timeout=10.0, headers={"User-Agent": "EarnAutoTracker/3.0"}) as client:
+    async with httpx.AsyncClient(timeout=10.0, headers={"User-Agent": "EarnAutoTracker/4.0"}) as client:
         # 1. Bitcoin Mainnet (Blockstream public read-only API)
         if btc_addr:
             try:
@@ -81,28 +146,31 @@ async def fetch_wallet_tracker(force: bool = False) -> dict[str, Any]:
                     cs = r.json().get("chain_stats") or {}
                     funded = int(cs.get("funded_txo_sum") or 0)
                     spent = int(cs.get("spent_txo_sum") or 0)
+                    rx_btc = round(funded / 1e8, 8)
                     snapshot["btc"] = {
                         "address": btc_addr,
                         "ok": True,
-                        "received_btc": round(funded / 1e8, 8),
+                        "received_btc": rx_btc,
                         "balance_btc": round((funded - spent) / 1e8, 8),
                         "tx_count": int(cs.get("tx_count") or 0),
                     }
+                    _check_delta("bitcoin", "BTC_RX", rx_btc, btc_addr)
             except Exception:
                 pass
 
-        # 2. Ethereum & BSC Public Read-Only RPCs
+        # 2. Ethereum, BSC & Polygon Public Read-Only RPCs
         if evm_addr and evm_addr.startswith("0x") and len(evm_addr) == 42:
             call_data = _encode_balance_of(evm_addr)
             for net_key, meta in TOKEN_CONTRACTS.items():
                 try:
                     nat_hex = await _eth_rpc(client, meta["rpc"], "eth_getBalance", [evm_addr, "latest"])
-                    nat_val = int(nat_hex, 16) / 1e18
+                    nat_val = round(int(nat_hex, 16) / 1e18, 6)
                     net_res: dict[str, Any] = {
                         "address": evm_addr,
                         "ok": True,
-                        meta["native"]: round(nat_val, 6),
+                        meta["native"]: nat_val,
                     }
+                    _check_delta(net_key, meta["native"], nat_val, evm_addr)
                     for sym, (contract, decimals) in meta["tokens"].items():
                         tok_hex = await _eth_rpc(
                             client,
@@ -111,23 +179,74 @@ async def fetch_wallet_tracker(force: bool = False) -> dict[str, Any]:
                             [{"to": contract, "data": call_data}, "latest"],
                         )
                         raw_int = int(tok_hex, 16) if tok_hex and tok_hex != "0x" else 0
-                        net_res[sym] = round(raw_int / (10**decimals), 4)
+                        tok_val = round(raw_int / (10**decimals), 4)
+                        net_res[sym] = tok_val
+                        _check_delta(net_key, sym, tok_val, evm_addr)
                     snapshot[net_key] = net_res
                 except Exception:
                     pass
+
+        # 3. Solana Mainnet (read-only SOL balance)
+        if sol_addr:
+            try:
+                sr = await client.post(
+                    "https://api.mainnet-beta.solana.com",
+                    json={"jsonrpc": "2.0", "id": 1, "method": "getBalance", "params": [sol_addr]},
+                )
+                if sr.status_code == 200:
+                    lamports = int(((sr.json().get("result") or {}).get("value")) or 0)
+                    sol_val = round(lamports / 1e9, 6)
+                    snapshot["solana"] = {"address": sol_addr, "ok": True, "SOL": sol_val}
+                    _check_delta("solana", "SOL", sol_val, sol_addr)
+            except Exception:
+                pass
+
+        # 4. TRON Mainnet via PublicNode (read-only TRX + TRC-20 USDT; avoids Trongrid SSL handshake issues)
+        if tron_addr:
+            try:
+                tr = await client.post(
+                    "https://tron-rpc.publicnode.com/wallet/getaccount",
+                    json={"address": tron_addr, "visible": True},
+                )
+                if tr.status_code == 200:
+                    acct = tr.json() or {}
+                    trx_val = round(int(acct.get("balance") or 0) / 1e6, 4)
+                    usdt_val = 0.0
+                    param_hex = _tron_b58_to_param_hex(tron_addr)
+                    if param_hex:
+                        ur = await client.post(
+                            "https://tron-rpc.publicnode.com/wallet/triggerconstantcontract",
+                            json={
+                                "owner_address": tron_addr,
+                                "contract_address": TRON_USDT_CONTRACT,
+                                "function_selector": "balanceOf(address)",
+                                "parameter": param_hex,
+                                "visible": True,
+                            },
+                        )
+                        if ur.status_code == 200:
+                            consts = (ur.json() or {}).get("constant_result") or []
+                            if consts and consts[0]:
+                                usdt_val = round(int(consts[0], 16) / 1e6, 4)
+                    snapshot["tron"] = {"address": tron_addr, "ok": True, "TRX": trx_val, "USDT": usdt_val}
+                    _check_delta("tron", "TRX", trx_val, tron_addr)
+                    _check_delta("tron", "USDT", usdt_val, tron_addr)
+            except Exception:
+                pass
 
     _wallet_cache = snapshot
     _wallet_cache_ts = time.time()
     return snapshot
 
 
-async def sync_upstream_bounty_statuses(max_checks: int = 10) -> dict[str, Any]:
+async def sync_upstream_bounty_statuses(max_checks: int = 12) -> dict[str, Any]:
     """
-    Automatically checks tracked GitHub bounty issues upstream:
-    - Marks closed/merged issues as `closed_upstream` so no wasted work occurs.
-    - Refreshes live comment count / competition notes automatically.
+    Checks tracked GitHub bounty issues upstream:
+    - Archives closed/merged issues as `closed_upstream`.
+    - Detects issues newly assigned to another developer (likely claimed!).
+    - Refreshes live comment count & winnability score.
     """
-    headers = {"User-Agent": "EarnAutoTracker/3.0", "Accept": "application/vnd.github+json"}
+    headers = {"User-Agent": "EarnAutoTracker/4.0", "Accept": "application/vnd.github+json"}
     gh_tok = os.getenv("GITHUB_TOKEN", "").strip()
     if gh_tok:
         headers["Authorization"] = f"Bearer {gh_tok}"
@@ -141,6 +260,7 @@ async def sync_upstream_bounty_statuses(max_checks: int = 10) -> dict[str, Any]:
 
     checked = 0
     closed_count = 0
+    assigned_count = 0
     async with httpx.AsyncClient(timeout=10.0, headers=headers) as client:
         for b in bounties:
             m = GH_ISSUE_RE.match(b.get("url") or "")
@@ -160,11 +280,12 @@ async def sync_upstream_bounty_statuses(max_checks: int = 10) -> dict[str, Any]:
                         b["id"],
                         {
                             "status": "closed_upstream",
-                            "competition_note": "Closed upstream on GitHub — auto-archived by tracker.",
+                            "competition_note": "Closed upstream on GitHub — auto-archived.",
                         },
                     )
                     closed_count += 1
                 else:
+                    assignees = [a.get("login", "") for a in (data.get("assignees") or []) if a.get("login")]
                     c_cnt = int(data.get("comments") or 0)
                     win_score, note = compute_winnability(
                         int(b.get("fit_score") or 60),
@@ -175,14 +296,18 @@ async def sync_upstream_bounty_statuses(max_checks: int = 10) -> dict[str, Any]:
                         len(b.get("description") or "") > 160,
                         data.get("created_at") or b.get("published_at") or "",
                     )
+                    if assignees:
+                        assigned_count += 1
+                        note = f"ASSIGNED to @{assignees[0]} — likely claimed ({c_cnt} comments)"
+                        win_score = max(10, win_score - 35)
                     update_job(b["id"], {"competition_note": note, "win_score": win_score})
             except Exception:
                 continue
 
-    if closed_count:
+    if closed_count or assigned_count:
         log_event(
-            f"Auto-Tracker synced {checked} GitHub bounties and auto-archived {closed_count} closed upstream issue(s).",
+            f"Auto-Tracker synced {checked} GitHub bounties: {closed_count} closed archived, {assigned_count} assigned/claimed detected.",
             level="info",
             source="tracker",
         )
-    return {"checked": checked, "closed_archived": closed_count}
+    return {"checked": checked, "closed_archived": closed_count, "assigned_detected": assigned_count}

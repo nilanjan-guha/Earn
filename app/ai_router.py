@@ -478,9 +478,10 @@ def _build_route_plan(
     if mode == "unrestricted":
         return [
             ("abliteration", model_override or default_for("abliteration")),
-            ("openrouter", default_for("openrouter")),
             ("gemini", default_for("gemini")),
+            ("abliteration", "abliterated-model-large-flash-v2"),
             ("cloudflare", default_for("cloudflare")),
+            ("openrouter", default_for("openrouter")),
         ]
     if mode == "fast_triage":
         return [
@@ -492,9 +493,10 @@ def _build_route_plan(
     if mode == "coding":
         return [
             ("gemini", model_override or "gemini-4-neon"),
-            ("openrouter", default_for("openrouter")),
             ("abliteration", default_for("abliteration")),
+            ("gemini", "gemini-helium"),
             ("cloudflare", "@cf/qwen/qwen2.5-coder-32b-instruct"),
+            ("openrouter", default_for("openrouter")),
         ]
     if mode == "local":
         return [
@@ -506,10 +508,80 @@ def _build_route_plan(
     # standard (proposals, evaluations, everyday tasks)
     return [
         ("gemini", model_override or default_for("gemini")),
+        ("abliteration", "abliterated-model-large-flash-v2"),
         ("cloudflare", default_for("cloudflare")),
         ("openrouter", default_for("openrouter")),
-        ("abliteration", "abliterated-model-large-flash-v2"),
     ]
+
+
+PROVIDER_TIMEOUT_SEC = {
+    "abliteration": 90.0,
+    "gemini": 95.0,
+    "openrouter": 45.0,
+    "cloudflare": 45.0,
+    "freellmapi": 20.0,
+}
+
+_telemetry_cache: dict[tuple[str, str], tuple[int, float]] = {}
+_telemetry_cache_ts: float = 0.0
+
+
+def _get_adaptive_model_scores() -> dict[tuple[str, str], tuple[int, float]]:
+    """Return {(provider, model): (runs, avg_score)} cached for 60s from model_telemetry."""
+    global _telemetry_cache, _telemetry_cache_ts
+    now = time.time()
+    if _telemetry_cache and (now - _telemetry_cache_ts) < 60.0:
+        return _telemetry_cache
+    try:
+        from app.db import get_model_leaderboard
+
+        rows = get_model_leaderboard()
+        parsed: dict[tuple[str, str], tuple[int, float]] = {}
+        for r in rows:
+            prov = str(r.get("provider") or "").lower().strip()
+            mod = str(r.get("model") or "").strip()
+            if prov and mod:
+                parsed[(prov, mod)] = (int(r.get("runs") or 0), float(r.get("avg_score") or 0.0))
+        _telemetry_cache = parsed
+        _telemetry_cache_ts = now
+    except Exception:
+        pass
+    return _telemetry_cache
+
+
+def _apply_adaptive_telemetry_order(plan: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """
+    Use live Critic telemetry to reorder auto-routed models:
+    - Proven strong models (runs >= 2, avg_score >= 70) move to the front.
+    - Untested or middling models stay in the middle preserving original order.
+    - Chronically weak models (runs >= 2, avg_score < 45) are demoted to the back.
+    """
+    scores = _get_adaptive_model_scores()
+    if not scores:
+        return plan
+    deduped: list[tuple[str, str]] = []
+    for item in plan:
+        if item not in deduped:
+            deduped.append(item)
+
+    strong: list[tuple[float, int, tuple[str, str]]] = []
+    middle: list[tuple[str, str]] = []
+    weak: list[tuple[str, str]] = []
+    for idx, item in enumerate(deduped):
+        meta = scores.get((item[0].lower(), item[1]))
+        if meta and meta[0] >= 2:
+            runs, avg_score = meta
+            if avg_score < 45.0:
+                weak.append(item)
+            elif avg_score >= 70.0:
+                strong.append((-avg_score, idx, item))
+            else:
+                middle.append(item)
+        else:
+            middle.append(item)
+
+    strong.sort(key=lambda x: (x[0], x[1]))
+    return [x[2] for x in strong] + middle + weak
 
 
 async def generate_ai_response(
@@ -525,30 +597,48 @@ async def generate_ai_response(
     started = time.perf_counter()
     effort = reasoning_effort or cfg["abliteration_reasoning_effort"] or "low"
     plan = _build_route_plan(task_mode, provider_override, model_override, cfg)
+    if (provider_override or "auto").lower().strip() == "auto":
+        plan = _apply_adaptive_telemetry_order(plan)
 
     errors: list[str] = []
     for idx, (prov, mod) in enumerate(plan):
+        cap_sec = PROVIDER_TIMEOUT_SEC.get(prov, 60.0)
         try:
             if prov == "abliteration":
                 if not cfg["abliteration_api_key"]:
                     raise RuntimeError("not configured")
-                text = await _call_abliteration(prompt, system_instruction, mod, effort, temperature)
+                text = await asyncio.wait_for(
+                    _call_abliteration(prompt, system_instruction, mod, effort, temperature),
+                    timeout=cap_sec,
+                )
             elif prov == "gemini":
                 if not (cfg["gemini_api_key"] or cfg["gemini_api_key_backup"]):
                     raise RuntimeError("not configured")
-                text = await _call_gemini_with_backup(prompt, system_instruction, mod)
+                text = await asyncio.wait_for(
+                    _call_gemini_with_backup(prompt, system_instruction, mod),
+                    timeout=cap_sec,
+                )
             elif prov == "openrouter":
                 if not cfg["openrouter_api_key"]:
                     raise RuntimeError("not configured")
-                text = await _call_openrouter(prompt, system_instruction, mod, temperature)
+                text = await asyncio.wait_for(
+                    _call_openrouter(prompt, system_instruction, mod, temperature),
+                    timeout=cap_sec,
+                )
             elif prov == "cloudflare":
                 if not (cfg["cloudflare_account_id"] and cfg["cloudflare_api_token"]):
                     raise RuntimeError("not configured")
-                text = await _call_cloudflare(prompt, system_instruction, mod)
+                text = await asyncio.wait_for(
+                    _call_cloudflare(prompt, system_instruction, mod),
+                    timeout=cap_sec,
+                )
             elif prov == "freellmapi":
                 if not cfg["freellmapi_url"]:
                     raise RuntimeError("not configured")
-                text = await _call_freellmapi(prompt, system_instruction, mod, temperature)
+                text = await asyncio.wait_for(
+                    _call_freellmapi(prompt, system_instruction, mod, temperature),
+                    timeout=cap_sec,
+                )
             else:
                 raise RuntimeError(f"Unknown provider {prov}")
 
@@ -564,6 +654,8 @@ async def generate_ai_response(
                 "fallback_note": fallback_note,
                 "latency_ms": int((time.perf_counter() - started) * 1000),
             }
+        except TimeoutError:
+            errors.append(f"{prov}/{mod}: timed out after {int(cap_sec)}s")
         except Exception as exc:
             errors.append(f"{prov}: {exc}")
 

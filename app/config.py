@@ -191,6 +191,7 @@ def get_public_config() -> dict[str, Any]:
         "coindcx_configured": bool(
             cfg["coindcx_usdc_erc20"] or cfg["coindcx_usdc_bsc"] or cfg["coindcx_btc_address"]
         ),
+        "extra_networks": [f"{cur} ({net})" for (cur, net) in cfg["extra_addresses"].keys()],
         "user_skills": cfg["user_skills"],
         "user_skills_csv": cfg["user_skills_csv"],
         "auto_scan_interval_sec": cfg["auto_scan_interval_sec"],

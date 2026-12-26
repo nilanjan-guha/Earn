@@ -61,6 +61,8 @@ def init_db() -> None:
                 network TEXT DEFAULT '',
                 chain_match TEXT DEFAULT 'check',
                 payout_instructions TEXT DEFAULT '',
+                agent_access TEXT DEFAULT 'CHECK_RULES',
+                pr_checklist TEXT DEFAULT '',
                 updated_at TEXT NOT NULL
             );
 
@@ -126,6 +128,25 @@ def init_db() -> None:
                 enabled INTEGER DEFAULT 1,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS wallet_snapshots (
+                asset_key TEXT PRIMARY KEY,
+                network TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                balance REAL NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS payment_alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                network TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                delta REAL NOT NULL,
+                new_balance REAL NOT NULL,
+                address TEXT DEFAULT '',
+                seen INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
             """
         )
 
@@ -138,6 +159,8 @@ def init_db() -> None:
             ("payout_instructions", "TEXT DEFAULT ''"),
             ("win_score", "INTEGER DEFAULT 50"),
             ("competition_note", "TEXT DEFAULT ''"),
+            ("agent_access", "TEXT DEFAULT 'CHECK_RULES'"),
+            ("pr_checklist", "TEXT DEFAULT ''"),
         ]:
             if col not in job_cols:
                 conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
@@ -168,6 +191,54 @@ def purge_non_bounty_jobs() -> int:
             """
         )
         return cur.rowcount or 0
+
+
+def purge_noise_bounties() -> int:
+    """Remove unfunded proposal/payout/digest noise rows still in discovered state."""
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            DELETE FROM jobs
+            WHERE status = 'discovered'
+              AND (
+                  LOWER(title) LIKE '%[bounty proposal]%'
+                  OR LOWER(title) LIKE '%bounty proposal%'
+                  OR LOWER(title) LIKE 'proposal:%'
+                  OR LOWER(title) LIKE '%[proposal]%'
+                  OR LOWER(title) LIKE '%[payout]%'
+                  OR LOWER(title) LIKE '%ops digest%'
+                  OR LOWER(title) LIKE '%[bounty claim]%'
+                  OR LOWER(title) LIKE '% proposal'
+                  OR budget_text LIKE '0.0000%'
+              )
+            """
+        )
+        return cur.rowcount or 0
+
+
+def recover_stale_jobs_and_agents() -> tuple[int, int]:
+    """Recover jobs/agents left stuck in working/coding after a crash or server restart."""
+    now = utc_now()
+    with get_conn() as conn:
+        j_cur = conn.execute(
+            """
+            UPDATE jobs
+            SET status = 'discovered', updated_at = ?
+            WHERE status = 'working'
+            """,
+            (now,),
+        )
+        a_cur = conn.execute(
+            """
+            UPDATE spawned_agents
+            SET status = 'failed',
+                error_text = COALESCE(NULLIF(error_text, ''), 'Interrupted by previous restart or Windows UTF-8 decode crash — click Retry.'),
+                updated_at = ?
+            WHERE status IN ('spawning', 'analyzing', 'coding')
+            """,
+            (now,),
+        )
+        return j_cur.rowcount or 0, a_cur.rowcount or 0
 
 
 def log_event(message: str, level: str = "info", source: str = "agent") -> None:
@@ -209,7 +280,7 @@ def upsert_discovered_job(job: dict[str, Any]) -> bool:
                 """
                 UPDATE jobs
                 SET win_score = ?, competition_note = ?, currency = ?, network = ?,
-                    chain_match = ?, payout_instructions = ?, updated_at = ?
+                    chain_match = ?, payout_instructions = ?, agent_access = COALESCE(NULLIF(?, ''), agent_access), updated_at = ?
                 WHERE id = ? AND status = 'discovered'
                 """,
                 (
@@ -219,6 +290,7 @@ def upsert_discovered_job(job: dict[str, Any]) -> bool:
                     job.get("network", ""),
                     job.get("chain_match", "check"),
                     job.get("payout_instructions", ""),
+                    job.get("agent_access", "CHECK_RULES"),
                     now,
                     job["id"],
                 ),
@@ -230,8 +302,8 @@ def upsert_discovered_job(job: dict[str, Any]) -> bool:
                 id, source, title, company, url, category, tags, budget_text,
                 description, published_at, discovered_at, status, fit_score,
                 win_score, competition_note, scam_risk, scam_notes,
-                currency, network, chain_match, payout_instructions, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                currency, network, chain_match, payout_instructions, agent_access, pr_checklist, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 job["id"],
@@ -255,18 +327,22 @@ def upsert_discovered_job(job: dict[str, Any]) -> bool:
                 job.get("network", ""),
                 job.get("chain_match", "check"),
                 job.get("payout_instructions", ""),
+                job.get("agent_access", "CHECK_RULES"),
+                job.get("pr_checklist", ""),
                 now,
             ),
         )
     return True
 
 
-def list_jobs(status: str | None = None, source: str | None = None, limit: int = 180) -> list[dict[str, Any]]:
+def list_jobs(status: str | None = None, source: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
     clauses: list[str] = []
     params: list[Any] = []
     if status and status != "all":
         clauses.append("status = ?")
         params.append(status)
+    else:
+        clauses.append("status != 'closed_upstream'")
     if source and source != "all":
         clauses.append("source = ?")
         params.append(source)
@@ -281,10 +357,10 @@ def list_jobs(status: str | None = None, source: str | None = None, limit: int =
                 CASE status
                     WHEN 'working' THEN 1
                     WHEN 'ready_for_review' THEN 2
-                    WHEN 'awaiting_human_action' THEN 3
-                    WHEN 'discovered' THEN 4
-                    WHEN 'submitted' THEN 5
-                    WHEN 'paid' THEN 6
+                    WHEN 'submitted' THEN 3
+                    WHEN 'paid' THEN 4
+                    WHEN 'awaiting_human_action' THEN 5
+                    WHEN 'discovered' THEN 6
                     ELSE 7
                 END,
                 win_score DESC,
@@ -333,6 +409,8 @@ def update_job(job_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
         "network",
         "chain_match",
         "payout_instructions",
+        "agent_access",
+        "pr_checklist",
     }
     clean: dict[str, Any] = {}
     for k, v in fields.items():
@@ -564,3 +642,57 @@ def get_model_leaderboard() -> list[dict[str, Any]]:
             """
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+# ---------- Persistent Wallet Baseline & Payment Arrival Alerts ----------
+
+def record_wallet_balance_and_detect_delta(
+    network: str, symbol: str, balance: float, address: str = ""
+) -> float:
+    """
+    Save the latest on-chain read-only balance and return positive delta if funds arrived
+    compared to the previously saved baseline (returns 0.0 on first baseline or no increase).
+    """
+    key = f"{network.lower()}:{symbol.upper()}"
+    now = utc_now()
+    bal = float(balance or 0.0)
+    delta = 0.0
+    with get_conn() as conn:
+        prev = conn.execute(
+            "SELECT balance FROM wallet_snapshots WHERE asset_key = ?", (key,)
+        ).fetchone()
+        if prev is not None:
+            diff = round(bal - float(prev["balance"] or 0.0), 8)
+            if diff > 1e-8:
+                delta = diff
+                conn.execute(
+                    """
+                    INSERT INTO payment_alerts (network, symbol, delta, new_balance, address, seen, created_at)
+                    VALUES (?, ?, ?, ?, ?, 0, ?)
+                    """,
+                    (network, symbol.upper(), delta, bal, address, now),
+                )
+        conn.execute(
+            """
+            INSERT INTO wallet_snapshots (asset_key, network, symbol, balance, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(asset_key) DO UPDATE SET balance = excluded.balance, updated_at = excluded.updated_at
+            """,
+            (key, network, symbol.upper(), bal, now),
+        )
+    return delta
+
+
+def list_payment_alerts(only_unseen: bool = True, limit: int = 20) -> list[dict[str, Any]]:
+    where = "WHERE seen = 0" if only_unseen else ""
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM payment_alerts {where} ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def mark_payment_alerts_seen() -> int:
+    with get_conn() as conn:
+        cur = conn.execute("UPDATE payment_alerts SET seen = 1 WHERE seen = 0")
+        return cur.rowcount or 0

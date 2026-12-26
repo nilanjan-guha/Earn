@@ -35,9 +35,13 @@ from app.db import (
     list_custom_feeds,
     list_jobs,
     list_logs,
+    list_payment_alerts,
     list_spawned_agents,
     log_event,
+    mark_payment_alerts_seen,
+    purge_noise_bounties,
     purge_non_bounty_jobs,
+    recover_stale_jobs_and_agents,
     update_job,
     upsert_discovered_job,
     utc_now,
@@ -45,12 +49,13 @@ from app.db import (
 from app.scanner import (
     compute_skill_fit,
     compute_winnability,
+    detect_agent_access,
     detect_currency_network_and_payout,
     make_job_id,
     quick_scam_check,
     run_bounty_scan,
 )
-from app.tracker import fetch_wallet_tracker, sync_upstream_bounty_statuses
+from app.tracker import fetch_wallet_tracker, get_cached_wallet_tracker, sync_upstream_bounty_statuses
 
 STATIC_DIR = BASE_DIR / "static"
 
@@ -59,10 +64,12 @@ class OrchestratorState:
     def __init__(self) -> None:
         self.auto_scan_enabled: bool = True
         self.auto_spawn_enabled: bool = True
+        self.auto_prep_fork_enabled: bool = False  # Safe default OFF: only pushes to USER'S OWN fork when ON
         self.auto_spawned_count: int = 0
-        self.auto_spawn_session_cap: int = 2
+        self.auto_spawn_session_cap: int = 6
         self.scanning: bool = False
         self.solving_batch: bool = False
+        self.last_error: str = ""
         self.last_scan_at: str = ""
         self.last_result: dict[str, Any] = {}
         self._task: asyncio.Task[None] | None = None
@@ -100,6 +107,14 @@ def _backfill_bounty_currencies() -> None:
         if not b.get("competition_note") or int(b.get("win_score") or 0) == 50:
             updates["win_score"] = win_score
             updates["competition_note"] = b.get("competition_note") or comp_note
+        if not b.get("agent_access") or b.get("agent_access") == "CHECK_RULES":
+            detected_acc = detect_agent_access(
+                b.get("source", "github_bounty"),
+                b.get("title", ""),
+                b.get("description", ""),
+            )
+            if detected_acc != b.get("agent_access"):
+                updates["agent_access"] = detected_acc
         if updates:
             update_job(b["id"], updates)
 
@@ -113,23 +128,53 @@ async def _run_autopilot_solve_batch(max_count: int = 2) -> int:
     try:
         candidates = [
             b
-            for b in list_jobs(status="discovered", source="all", limit=60)
+            for b in list_jobs(status="discovered", source="all", limit=80)
             if b.get("scam_risk") != "high"
             and b.get("source") in {"github_bounty", "superteam_bounty", "devpost_challenge", "custom"}
+            and b.get("chain_match") != "usd_only"
+            and not str(b.get("competition_note") or "").startswith("ASSIGNED to @")
             and not get_agents_for_bounty(b["id"])
         ][:max_count]
+        if not candidates:
+            candidates = [
+                b
+                for b in list_jobs(status="discovered", source="all", limit=80)
+                if b.get("scam_risk") != "high"
+                and b.get("source") in {"github_bounty", "superteam_bounty", "devpost_challenge", "custom"}
+                and not str(b.get("competition_note") or "").startswith("ASSIGNED to @")
+                and not get_agents_for_bounty(b["id"])
+            ][:max_count]
 
         async def _solve_one(bounty: dict[str, Any]) -> int:
             async with sem:
                 try:
-                    await spawn_specialist_agent_for_bounty(
+                    res = await spawn_specialist_agent_for_bounty(
                         bounty_id=bounty["id"],
                         task_mode="unrestricted",
                         provider_override="auto",
+                        skip_if_claimed=True,
                     )
+                    if res.get("skipped"):
+                        return 0
                     orch.auto_spawned_count += 1
+                    orch.last_error = ""
+                    # Optional Safe Auto-Prep Fork (pushes ONLY to user's own fork when explicitly enabled AND high score + no anti-AI rule)
+                    ag = res.get("agent") or {}
+                    fresh_b = get_job(bounty["id"]) or {}
+                    if (
+                        orch.auto_prep_fork_enabled
+                        and ag.get("repo_cloned")
+                        and ag.get("syntax_ok")
+                        and int(ag.get("review_score") or 0) >= 85
+                        and fresh_b.get("agent_access") not in {"HUMAN_ONLY", "NO_AI_POLICY"}
+                    ):
+                        try:
+                            await prepare_github_pr_branch(ag["id"])
+                        except Exception as fexc:
+                            log_event(f"Auto-Prep Fork skipped for {ag['id']}: {fexc}", level="warn", source="github_pr")
                     return 1
                 except Exception as exc:
+                    orch.last_error = str(exc)[:200]
                     log_event(
                         f"Autopilot solver skipped '{bounty['title'][:40]}': {exc}",
                         level="warn",
@@ -180,11 +225,19 @@ async def _background_scout_loop() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     init_db()
+    rec_jobs, rec_agents = recover_stale_jobs_and_agents()
     removed = purge_non_bounty_jobs()
+    noise_removed = purge_noise_bounties()
     _backfill_bounty_currencies()
-    if removed:
-        log_event(f"Purged {removed} non-bounty listings.", level="info", source="system")
-    log_event("Autopilot Bounty Engine started (Find -> Analyze -> Spawn Agent -> Solve -> Ready for Approval).", level="info", source="system")
+    if rec_jobs or rec_agents:
+        log_event(
+            f"Recovered {rec_jobs} stuck bounty job(s) & {rec_agents} interrupted agent(s) from previous run.",
+            level="warn",
+            source="system",
+        )
+    if removed or noise_removed:
+        log_event(f"Purged {removed} non-bounty & {noise_removed} unfunded/proposal noise listings.", level="info", source="system")
+    log_event("Autopilot Bounty Engine started (Find -> Analyze -> Spawn Agent -> Solve -> Ready for Review).", level="info", source="system")
     orch._task = asyncio.create_task(_background_scout_loop())
     try:
         yield
@@ -196,9 +249,18 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="Earn Multi-Agent Bounty Factory", lifespan=lifespan)
 
 
+ALLOWED_LOCAL_ORIGINS = {"http://127.0.0.1:8000", "http://localhost:8000"}
+
+
 @app.middleware("http")
-async def disable_static_cache(request: Request, call_next):
+async def security_and_cache_middleware(request: Request, call_next):
+    origin = (request.headers.get("origin") or "").strip()
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"} and origin and origin not in ALLOWED_LOCAL_ORIGINS:
+        return Response(content='{"detail":"Cross-origin local request blocked."}', status_code=403, media_type="application/json")
     response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
     if request.url.path == "/" or request.url.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-store, max-age=0"
     return response
@@ -324,10 +386,10 @@ async def shutdown_server():
 async def get_state(status: str = "all", source: str = "all"):
     cfg = get_public_config()
     models = await list_all_models(force_refresh=False)
-    bounties = [b for b in list_jobs(status=status, source=source) if b.get("status") != "closed_upstream"]
-    all_bounties = [b for b in list_jobs(status="all", source="all", limit=400) if b.get("status") != "closed_upstream"]
+    bounties = list_jobs(status=status, source=source, limit=250)
+    all_bounties = list_jobs(status="all", source="all", limit=500)
     agents = list_spawned_agents(limit=80)
-    wallet = await fetch_wallet_tracker(force=False)
+    wallet = get_cached_wallet_tracker()
     leaderboard = get_model_leaderboard()
     counts = {
         "total": len(all_bounties),
@@ -336,9 +398,12 @@ async def get_state(status: str = "all", source: str = "all"):
         "bug_bounty": sum(1 for b in all_bounties if b["source"] == "bug_bounty"),
         "devpost_challenge": sum(1 for b in all_bounties if b["source"] == "devpost_challenge"),
         "solved": sum(1 for b in all_bounties if b["status"] in {"ready_for_review", "submitted", "paid"}),
+        "working": sum(1 for b in all_bounties if b["status"] == "working"),
+        "matched": sum(1 for b in all_bounties if b.get("chain_match") in {"matched", "check"}),
         "paid": sum(1 for b in all_bounties if b["status"] == "paid"),
         "agents_total": len(agents),
         "agents_completed": sum(1 for a in agents if a["status"] == "completed"),
+        "agents_failed": sum(1 for a in agents if a["status"] == "failed"),
         "agents_active": sum(1 for a in agents if a["status"] in {"spawning", "analyzing", "coding"}),
     }
     return {
@@ -347,10 +412,12 @@ async def get_state(status: str = "all", source: str = "all"):
         "scanner": {
             "auto_enabled": orch.auto_scan_enabled,
             "auto_spawn_enabled": orch.auto_spawn_enabled,
+            "auto_prep_fork_enabled": orch.auto_prep_fork_enabled,
             "auto_spawned_count": orch.auto_spawned_count,
             "auto_spawn_cap": orch.auto_spawn_session_cap,
             "scanning": orch.scanning,
             "solving_batch": orch.solving_batch,
+            "last_error": orch.last_error,
             "last_scan_at": orch.last_scan_at,
             "last_result": orch.last_result,
             "interval_sec": cfg["auto_scan_interval_sec"],
@@ -359,11 +426,19 @@ async def get_state(status: str = "all", source: str = "all"):
         "bounties": bounties,
         "agents": agents,
         "wallet_tracker": wallet,
+        "payment_alerts": list_payment_alerts(only_unseen=True, limit=20),
+        "best_model": leaderboard[0] if leaderboard else None,
         "model_leaderboard": leaderboard,
         "ledger": get_ledger_summary(cfg["manual_budget_cap_inr"]),
         "custom_feeds": list_custom_feeds(),
         "logs": list_logs(80),
     }
+
+
+@app.post("/api/alerts/dismiss")
+async def dismiss_payment_alerts():
+    cleared = mark_payment_alerts_seen()
+    return {"ok": True, "dismissed": cleared}
 
 
 @app.get("/api/tracker/wallet")
@@ -437,6 +512,17 @@ async def toggle_auto_spawn(payload: ToggleBoolRequest):
     return {"auto_spawn_enabled": orch.auto_spawn_enabled}
 
 
+@app.post("/api/agents/auto-fork/toggle")
+async def toggle_auto_fork(payload: ToggleBoolRequest):
+    orch.auto_prep_fork_enabled = payload.enabled
+    log_event(
+        f"Auto-Prepare Fork (own fork only, Critic >=85, respects NO_AI_POLICY) {'ON' if payload.enabled else 'OFF'}.",
+        level="action" if payload.enabled else "info",
+        source="github_pr",
+    )
+    return {"auto_prep_fork_enabled": orch.auto_prep_fork_enabled}
+
+
 @app.post("/api/autopilot/run-batch")
 async def run_autopilot_batch():
     if orch.solving_batch:
@@ -478,9 +564,20 @@ async def read_agent_file(agent_id: str, path: str = Query(..., min_length=1)):
         raise HTTPException(status_code=404, detail="Agent not found")
     base = (AGENTS_DIR / agent_id).resolve()
     target = (base / path).resolve()
-    if not str(target).startswith(str(base)) or not target.is_file():
+    if not target.is_relative_to(base) or not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
     return PlainTextResponse(target.read_text(encoding="utf-8", errors="replace"))
+
+
+@app.get("/api/agents/{agent_id}/claim-message", response_class=PlainTextResponse)
+async def get_agent_claim_message(agent_id: str):
+    agent = get_spawned_agent(agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    claim_file = (AGENTS_DIR / agent_id / "PR_CLAIM_MESSAGE.md").resolve()
+    if not claim_file.is_relative_to(AGENTS_DIR.resolve()) or not claim_file.is_file():
+        raise HTTPException(status_code=404, detail="Claim message not ready")
+    return PlainTextResponse(claim_file.read_text(encoding="utf-8", errors="replace"))
 
 
 @app.get("/api/agents/{agent_id}/zip")
@@ -522,6 +619,8 @@ async def prepare_pr_endpoint(agent_id: str):
 
 @app.post("/api/bounties/custom")
 async def add_custom_bounty(payload: CustomBountyRequest):
+    if payload.url.strip() and not payload.url.strip().startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="URL must start with http:// or https://")
     cfg = get_runtime_config()
     scam_risk, scam_notes = quick_scam_check(payload.title, payload.description)
     bid = make_job_id("custom", f"{payload.title}:{utc_now()}")

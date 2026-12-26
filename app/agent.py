@@ -49,6 +49,26 @@ MAX_IMPROVEMENT_ROUNDS = 3
 TARGET_CRITIC_SCORE = 85
 
 
+def _run_utf8(
+    cmd: list[str],
+    timeout: int = 20,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a subprocess with strict UTF-8 decoding (prevents Windows cp1252 UnicodeDecodeError crashes)."""
+    proc_env = dict(env if env is not None else os.environ)
+    proc_env.setdefault("PYTHONIOENCODING", "utf-8")
+    proc_env.setdefault("LC_ALL", "C.UTF-8")
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        env=proc_env,
+    )
+
+
 def build_upi_uri(
     upi_id: str,
     payee_name: str = "",
@@ -263,8 +283,55 @@ class _SimpleHTMLCheck(HTMLParser):
                 self.inline_styles += 1
 
 
-def _verify_generated_files_sync(root_dir: Path, rel_paths: list[str]) -> tuple[bool, str, list[str]]:
-    """Safe non-executing syntax & lint check across Python, JS, TypeScript, JSON, CSS, and HTML."""
+STUB_LINE_RE = re.compile(
+    r"(?:#|//)\s*(?:TODO|FIXME)\s*:|\braise\s+NotImplementedError\b|throw\s+new\s+Error\(\s*['\"]not\s+implemented",
+    re.IGNORECASE,
+)
+SECRET_PATTERN_RE = re.compile(
+    r"(?:sk-or-v1-[A-Za-z0-9_\-]{16,}|ak_[A-Za-z0-9_\-]{18,}|cfut_[A-Za-z0-9_\-]{18,}"
+    r"|AIza[0-9A-Za-z_\-]{30,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
+)
+DANGEROUS_CODE_RE = re.compile(
+    r"(?:curl\s+[^\n|]+\|\s*(?:sh|bash)|wget\s+[^\n|]+\|\s*(?:sh|bash)|rm\s+-rf\s+/\s*(?:$|\s|;))",
+    re.IGNORECASE,
+)
+
+
+def scan_content_for_security_issues(text: str, cfg: dict[str, Any] | None = None) -> list[str]:
+    """Scan generated code/diffs for leaked .env secrets, API tokens, private keys, or destructive shell pipes."""
+    if not text:
+        return []
+    issues: list[str] = []
+    if SECRET_PATTERN_RE.search(text):
+        issues.append("Secret/API key/private key pattern detected")
+    if DANGEROUS_CODE_RE.search(text):
+        issues.append("Dangerous shell pipe or destructive command detected")
+    rcfg = cfg or get_runtime_config()
+    secret_keys = [
+        "abliteration_api_key",
+        "gemini_api_key",
+        "gemini_api_key_backup",
+        "openrouter_api_key",
+        "cloudflare_api_token",
+        "freellmapi_api_key",
+        "devto_api_key",
+        "muapi_api_key",
+        "telegram_api_hash",
+        "user_upi_id",
+    ]
+    for k in secret_keys:
+        val = str(rcfg.get(k) or "").strip()
+        if val and len(val) >= 10 and val in text:
+            issues.append(f"Leaked .env value ({k}) detected in code/patch")
+            break
+    return issues
+
+
+def _verify_generated_files_sync(
+    root_dir: Path, rel_paths: list[str], repo_dir: Path | None = None
+) -> tuple[bool, str, list[str]]:
+    """Safe non-executing syntax, lint, truncation, and stub check across generated files."""
     errors: list[str] = []
     checked = 0
     for rel in rel_paths:
@@ -272,6 +339,10 @@ def _verify_generated_files_sync(root_dir: Path, rel_paths: list[str]) -> tuple[
         if not fp.is_file():
             continue
         ext = fp.suffix.lower()
+        src = ""
+        if ext in {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".css", ".html"}:
+            src = fp.read_text(encoding="utf-8", errors="ignore")
+
         if ext == ".py":
             checked += 1
             try:
@@ -287,20 +358,19 @@ def _verify_generated_files_sync(root_dir: Path, rel_paths: list[str]) -> tuple[
         elif ext in {".js", ".mjs", ".cjs"}:
             checked += 1
             try:
-                r = subprocess.run(["node", "--check", str(fp)], capture_output=True, text=True, timeout=8)
+                r = _run_utf8(["node", "--check", str(fp)], timeout=8)
                 if r.returncode != 0:
-                    errors.append(f"{rel}: JS syntax error -> {(r.stderr or r.stdout)[:180]}")
+                    err_txt = (r.stderr or r.stdout or "syntax error")[:180]
+                    errors.append(f"{rel}: JS syntax error -> {err_txt}")
             except Exception:
                 pass
         elif ext in {".ts", ".tsx"}:
             checked += 1
-            src = fp.read_text(encoding="utf-8", errors="ignore")
             bal = _check_balanced_delimiters(src)
             if bal:
                 errors.append(f"{rel}: TypeScript {bal}")
         elif ext == ".css":
             checked += 1
-            src = fp.read_text(encoding="utf-8", errors="ignore")
             bal = _check_balanced_delimiters(src)
             if bal:
                 errors.append(f"{rel}: CSS {bal}")
@@ -308,7 +378,6 @@ def _verify_generated_files_sync(root_dir: Path, rel_paths: list[str]) -> tuple[
                 errors.append(f"{rel}: CSS missing -webkit-backdrop-filter for Safari compatibility")
         elif ext == ".html":
             checked += 1
-            src = fp.read_text(encoding="utf-8", errors="ignore")
             parser = _SimpleHTMLCheck()
             try:
                 parser.feed(src)
@@ -317,8 +386,34 @@ def _verify_generated_files_sync(root_dir: Path, rel_paths: list[str]) -> tuple[
             except Exception as exc:
                 errors.append(f"{rel}: HTML parse error -> {str(exc)[:160]}")
 
+        # Pre-flight security scan: block leaked secrets, tokens, or destructive shell pipes in generated files
+        if src:
+            sec_hits = scan_content_for_security_issues(src)
+            for hit in sec_hits:
+                errors.append(f"{rel}: SECURITY BLOCK -> {hit}")
+
+        # Pre-flight patch integrity: flag leftover TODO/FIXME/NotImplementedError stubs in code files
+        if ext in {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx"} and src:
+            stub_match = STUB_LINE_RE.search(src)
+            if stub_match:
+                errors.append(f"{rel}: Incomplete stub detected ('{stub_match.group(0).strip()[:48]}')")
+
+        # Pre-flight truncation check against original HEAD file in cloned repo
+        if repo_dir and repo_dir.is_dir() and ext in {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".css", ".html"}:
+            try:
+                orig_res = _run_utf8(["git", "-C", str(repo_dir), "show", f"HEAD:{rel}"], timeout=8)
+                if orig_res.returncode == 0 and orig_res.stdout:
+                    orig_lines = len(orig_res.stdout.splitlines())
+                    new_lines = len(src.splitlines())
+                    if orig_lines >= 40 and new_lines < int(orig_lines * 0.35):
+                        errors.append(
+                            f"{rel}: Suspicious truncation ({new_lines} lines vs {orig_lines} original lines in HEAD)"
+                        )
+            except Exception:
+                pass
+
     if not errors:
-        return True, f"All checks PASSED ({checked} Py/JS/TS/JSON/CSS/HTML files verified).", []
+        return True, f"All checks PASSED ({checked} Py/JS/TS/JSON/CSS/HTML files verified, no stubs/truncation).", []
     return False, f"Verification FAILED ({len(errors)} issue(s)): " + " | ".join(errors[:3]), errors
 
 
@@ -328,29 +423,17 @@ def _clone_and_collect_repo_context_sync(
     clone_url = f"https://github.com/{owner}/{repo}.git"
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
-    res = subprocess.run(
+    res = _run_utf8(
         ["git", "clone", "--depth", "1", "--single-branch", clone_url, str(repo_dir)],
-        capture_output=True,
-        text=True,
-        timeout=40,
+        timeout=45,
         env=env,
     )
     if res.returncode != 0:
-        return {"cloned": False, "error": (res.stderr or res.stdout or "git clone failed")[:220]}
+        return {"cloned": False, "error": ((res.stderr or res.stdout or "git clone failed").strip())[:220]}
 
-    branch = subprocess.run(
-        ["git", "-C", str(repo_dir), "rev-parse", "--abbrev-ref", "HEAD"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-    ).stdout.strip() or "main"
+    branch = (_run_utf8(["git", "-C", str(repo_dir), "rev-parse", "--abbrev-ref", "HEAD"], timeout=10).stdout or "").strip() or "main"
 
-    recent_commits = subprocess.run(
-        ["git", "-C", str(repo_dir), "log", "-n", "5", "--oneline"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-    ).stdout.strip()
+    recent_commits = (_run_utf8(["git", "-C", str(repo_dir), "log", "-n", "5", "--oneline"], timeout=10).stdout or "").strip()
 
     # Extract exact backticked identifiers, file paths, and error symbols from the full issue
     issue_blob = f"{bounty_title}\n{bounty_desc[:3500]}"
@@ -429,29 +512,54 @@ def _clone_and_collect_repo_context_sync(
     }
 
 
+def _extract_pr_checklist_sync(repo_dir: Path) -> tuple[str, str]:
+    """Read CONTRIBUTING.md / PR template to extract concise maintainer criteria & anti-AI policy flags."""
+    candidates = [
+        "CONTRIBUTING.md",
+        ".github/CONTRIBUTING.md",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        ".github/pull_request_template.md",
+        "docs/CONTRIBUTING.md",
+    ]
+    found_parts: list[str] = []
+    anti_ai_flag = ""
+    for rel in candidates:
+        fp = repo_dir / rel
+        if not fp.is_file():
+            continue
+        try:
+            txt = fp.read_text(encoding="utf-8", errors="ignore")[:3500]
+        except Exception:
+            continue
+        low = txt.lower()
+        if any(p in low for p in ("no ai", "no llm", "no automated pr", "do not submit ai", "ban ai", "ai-generated pr")):
+            anti_ai_flag = "NO_AI_POLICY"
+        bullets: list[str] = []
+        for line in txt.splitlines():
+            s = line.strip()
+            if not s or s.startswith("<!--"):
+                continue
+            if (
+                s.startswith(("- [ ]", "* [ ]", "- ", "* "))
+                or any(k in s.lower() for k in ("pytest", "npm test", "cargo test", "go test", "lint", "sign-off", "cla", "commit", "conventional"))
+            ):
+                clean = re.sub(r"\s+", " ", s)[:130]
+                if clean not in bullets:
+                    bullets.append(clean)
+            if len(bullets) >= 5:
+                break
+        if bullets:
+            found_parts.append(f"[{rel}] " + " | ".join(bullets[:5]))
+    return " || ".join(found_parts)[:600], anti_ai_flag
+
+
 def _generate_git_diff_sync(repo_dir: Path) -> tuple[str, str, str]:
     """Return (git_status_short, diff_stat_summary, unified_diff)."""
-    status = subprocess.run(
-        ["git", "-C", str(repo_dir), "status", "--short"],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    ).stdout.strip()
-    subprocess.run(["git", "-C", str(repo_dir), "add", "-N", "."], capture_output=True, text=True, timeout=15)
-    diff_stat = subprocess.run(
-        ["git", "-C", str(repo_dir), "diff", "--stat"],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    ).stdout.strip()
-    diff = subprocess.run(["git", "-C", str(repo_dir), "diff"], capture_output=True, text=True, timeout=20).stdout
-    # Compact surgical summary line (e.g. "+42 / -7 lines across 2 files")
-    numstat = subprocess.run(
-        ["git", "-C", str(repo_dir), "diff", "--numstat"],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    ).stdout.strip()
+    status = (_run_utf8(["git", "-C", str(repo_dir), "status", "--short"], timeout=15).stdout or "").strip()
+    _run_utf8(["git", "-C", str(repo_dir), "add", "-N", "."], timeout=15)
+    diff_stat = (_run_utf8(["git", "-C", str(repo_dir), "diff", "--stat"], timeout=15).stdout or "").strip()
+    diff = _run_utf8(["git", "-C", str(repo_dir), "diff"], timeout=25).stdout or ""
+    numstat = (_run_utf8(["git", "-C", str(repo_dir), "diff", "--numstat"], timeout=15).stdout or "").strip()
     added, deleted, touched = 0, 0, 0
     for line in numstat.splitlines():
         parts = line.split("\t")
@@ -459,26 +567,38 @@ def _generate_git_diff_sync(repo_dir: Path) -> tuple[str, str, str]:
             added += int(parts[0])
             deleted += int(parts[1])
             touched += 1
-    stat_summary = f"+{added}/-{deleted} lines across {touched} file(s)" if touched else (diff_stat.splitlines()[-1] if diff_stat else "0 changes")
+    stat_summary = (
+        f"+{added}/-{deleted} lines across {touched} file(s)"
+        if touched
+        else (diff_stat.splitlines()[-1] if diff_stat else "0 changes")
+    )
     return status, stat_summary, diff
 
 
-async def _fetch_full_github_issue(owner: str, repo: str, issue_num: str) -> tuple[str, int]:
+async def _fetch_full_github_issue(owner: str, repo: str, issue_num: str) -> tuple[str, int, list[str], int]:
+    """Fetch issue body, recent comments, /attempt mentions, assignees, and competing open PR count."""
     try:
-        headers = {"User-Agent": "EarnBountyAgent/3.0"}
+        headers = {"User-Agent": "EarnBountyAgent/4.0", "Accept": "application/vnd.github+json"}
         gh_tok = os.getenv("GITHUB_TOKEN", "").strip()
         if gh_tok:
             headers["Authorization"] = f"Bearer {gh_tok}"
         async with httpx.AsyncClient(timeout=12.0, headers=headers) as client:
             r = await client.get(f"https://api.github.com/repos/{owner}/{repo}/issues/{issue_num}")
             if r.status_code != 200:
-                return "", 0
+                return "", 0, [], 0
             issue = r.json()
             body = issue.get("body") or ""
+            assignees = [a.get("login", "") for a in (issue.get("assignees") or []) if a.get("login")]
             comments_text = ""
             pr_mentions = 0
-            cr = await client.get(f"https://api.github.com/repos/{owner}/{repo}/issues/{issue_num}/comments?per_page=8")
-            if cr.status_code == 200:
+            open_prs = 0
+
+            cr, pr_r = await asyncio.gather(
+                client.get(f"https://api.github.com/repos/{owner}/{repo}/issues/{issue_num}/comments?per_page=8"),
+                client.get(f"https://api.github.com/search/issues?q=is:pr+is:open+repo:{owner}/{repo}+{issue_num}&per_page=1"),
+                return_exceptions=True,
+            )
+            if not isinstance(cr, BaseException) and cr.status_code == 200:
                 parts = []
                 for c in cr.json()[:8]:
                     user = (c.get("user") or {}).get("login", "user")
@@ -488,9 +608,12 @@ async def _fetch_full_github_issue(owner: str, repo: str, issue_num: str) -> tup
                     parts.append(f"@{user}: {cbody}")
                 if parts:
                     comments_text = "\n\nRecent Issue Comments:\n" + "\n---\n".join(parts)
-            return (body[:4500] + comments_text).strip(), pr_mentions
+            if not isinstance(pr_r, BaseException) and pr_r.status_code == 200:
+                open_prs = int(pr_r.json().get("total_count") or 0)
+
+            return (body[:4500] + comments_text).strip(), pr_mentions, assignees, open_prs
     except Exception:
-        return "", 0
+        return "", 0, [], 0
 
 
 def _apply_file_blocks(
@@ -511,7 +634,7 @@ def _apply_file_blocks(
 
         if repo_cloned and repo_dir.is_dir():
             repo_target = (repo_dir / rel).resolve()
-            if str(repo_target).startswith(str(repo_dir.resolve())):
+            if repo_target.is_relative_to(repo_dir.resolve()):
                 repo_target.parent.mkdir(parents=True, exist_ok=True)
                 repo_target.write_text(body, encoding="utf-8")
                 repo_rel_files.append(rel.as_posix())
@@ -617,18 +740,56 @@ async def spawn_specialist_agent_for_bounty(
     reasoning_effort: str = "",
     manual_note: str = "",
     manual_cost_inr: float = 0.0,
+    skip_if_claimed: bool = False,
 ) -> dict[str, Any]:
     """
     Autonomous Self-Improving Multi-Agent Pipeline (Up to 3 Self-Improvement Rounds):
+    - Pre-flight claimed/assigned/open-PR check before spending AI tokens
     - Shallow-clones real GitHub repo into isolated agents/<agent_id>/repo/
     - Designs bespoke Specialist Agent + standalone runner
-    - Runs up to 3 autonomous build -> static verify (Py/JS/TS/JSON/CSS/HTML) -> cross-model Critic -> escalate/repair rounds
-    - Records live provider telemetry so the system learns which model performs best
+    - Runs up to 3 autonomous build -> static/stub/truncation verify -> cross-model Critic -> escalate/repair rounds
+    - Records live provider telemetry so the router learns which model performs best
     - Packages solution.patch + modified files + PR_CLAIM_MESSAGE.md + solution_bundle.zip
     """
     bounty = get_job(bounty_id)
     if not bounty:
         raise ValueError("Bounty not found")
+
+    # Pre-solve claimed/open-PR check BEFORE spawning workspace or spending AI tokens
+    prefetched_issue: tuple[str, int, list[str], int] | None = None
+    gh_match = GH_ISSUE_RE.match(bounty.get("url") or "")
+    issue_number = ""
+    if gh_match:
+        owner, repo, issue_number = gh_match.group(1), gh_match.group(2), gh_match.group(3)
+        prefetched_issue = await _fetch_full_github_issue(owner, repo, issue_number)
+        _fi, pr_mentions, assignees, open_prs = prefetched_issue
+        if assignees or open_prs > 0:
+            warn_bits: list[str] = []
+            if assignees:
+                warn_bits.append(f"ASSIGNED to @{assignees[0]} — likely claimed")
+            if open_prs > 0:
+                warn_bits.append(f"{open_prs} competing open PR(s)")
+            if pr_mentions > 0:
+                warn_bits.append(f"{pr_mentions} /attempt comment(s)")
+            update_job(
+                bounty_id,
+                {
+                    "competition_note": " | ".join(warn_bits),
+                    "win_score": max(10, int(bounty.get("win_score") or 50) - (35 if assignees else 15)),
+                },
+            )
+            log_event(
+                f"Pre-solve warning on '{bounty['title'][:45]}': {' | '.join(warn_bits)}.",
+                level="warn",
+                source="preflight",
+            )
+            if skip_if_claimed and assignees:
+                log_event(
+                    f"Autopilot skipped '{bounty['title'][:45]}' to save tokens (already assigned to @{assignees[0]}).",
+                    level="info",
+                    source="preflight",
+                )
+                return {"skipped": True, "reason": " | ".join(warn_bits), "bounty_id": bounty_id}
 
     cfg = get_runtime_config()
     cost = max(0.0, float(manual_cost_inr or 0))
@@ -676,27 +837,39 @@ async def spawn_specialist_agent_for_bounty(
     )
 
     try:
-        # Phase 0: Clone real GitHub repo & read full issue
+        # Phase 0: Clone real GitHub repo & apply prefetched issue context
         repo_ctx: dict[str, Any] = {"cloned": False}
         full_issue_text = bounty["description"]
-        gh_match = GH_ISSUE_RE.match(bounty.get("url") or "")
-        issue_number = ""
         if gh_match:
             owner, repo, issue_number = gh_match.group(1), gh_match.group(2), gh_match.group(3)
-            (fetched_issue, pr_mentions), repo_ctx = await asyncio.gather(
-                _fetch_full_github_issue(owner, repo, issue_number),
-                asyncio.to_thread(
-                    _clone_and_collect_repo_context_sync,
-                    owner,
-                    repo,
-                    bounty["title"],
-                    bounty["description"],
-                    repo_dir,
-                ),
+            repo_ctx = await asyncio.to_thread(
+                _clone_and_collect_repo_context_sync,
+                owner,
+                repo,
+                bounty["title"],
+                bounty["description"],
+                repo_dir,
             )
+            fetched_issue, pr_mentions, _assignees, open_prs = prefetched_issue or ("", 0, [], 0)
             if fetched_issue:
                 full_issue_text = fetched_issue
-            if pr_mentions > 0:
+            if repo_ctx.get("cloned"):
+                pr_checklist, policy_flag = await asyncio.to_thread(_extract_pr_checklist_sync, repo_dir)
+                jb_updates: dict[str, Any] = {}
+                if pr_checklist:
+                    jb_updates["pr_checklist"] = pr_checklist
+                if policy_flag:
+                    jb_updates["agent_access"] = policy_flag
+                    log_event(
+                        f"[{agent_id}] Maintainer CONTRIBUTING.md flags {policy_flag} — manual human review strongly required.",
+                        level="warn",
+                        source="policy",
+                    )
+                if jb_updates:
+                    update_job(bounty_id, jb_updates)
+                repo_ctx["pr_checklist"] = pr_checklist
+                repo_ctx["policy_flag"] = policy_flag
+            if pr_mentions > 0 and not _assignees and open_prs == 0:
                 update_job(bounty_id, {"competition_note": f"{pr_mentions} PR/attempt comment(s) on issue"})
 
         # Phase 1: Architect Blueprint
@@ -861,7 +1034,10 @@ async def spawn_specialist_agent_for_bounty(
                 sol_rel_files = ["SOLUTION.md"]
 
             syntax_ok, syntax_report, syntax_errors = await asyncio.to_thread(
-                _verify_generated_files_sync, solution_dir, sol_rel_files
+                _verify_generated_files_sync,
+                solution_dir,
+                sol_rel_files,
+                repo_dir if repo_ctx.get("cloned") else None,
             )
             if repo_ctx.get("cloned") and applied_repo_paths:
                 git_status_txt, diff_stat_summary, patch_txt = await asyncio.to_thread(_generate_git_diff_sync, repo_dir)
@@ -911,10 +1087,16 @@ async def spawn_specialist_agent_for_bounty(
         )
 
         closes_line = f"Closes #{issue_number}" if issue_number else ""
+        checklist_section = (
+            f"## Maintainer PR Rules (from repo CONTRIBUTING/template)\n{repo_ctx.get('pr_checklist')}\n\n"
+            if repo_ctx.get("pr_checklist")
+            else ""
+        )
         pr_claim_md = (
             f"# Pull Request & Bounty Claim — {bounty['title']}\n\n"
             f"{closes_line}\n\n"
             f"## Solution Summary\n{plan_summary}\n\n"
+            f"{checklist_section}"
             f"## Autonomous Quality Audit ({rounds_run} Round(s): {progression})\n"
             f"- **Static Verification:** {syntax_report}\n"
             f"- **Independent AI Critic:** {critic['score']}/100 ({critic['critic_route']}) — {critic['verdict']}\n"
@@ -1004,6 +1186,17 @@ def _prepare_pr_branch_sync(agent_id: str) -> dict[str, Any]:
     if not agent:
         raise ValueError("Agent not found")
 
+    if not agent.get("syntax_ok"):
+        raise RuntimeError("Security/Syntax gate blocked push: fix syntax or security issues first.")
+    if int(agent.get("review_score") or 0) < 70:
+        raise RuntimeError(f"Quality gate blocked push: Critic score {agent.get('review_score')}/100 < 70.")
+
+    bounty = get_job(agent["bounty_id"]) or {}
+    if bounty.get("agent_access") in {"HUMAN_ONLY", "NO_AI_POLICY"}:
+        raise RuntimeError(
+            f"Policy gate blocked auto-push: bounty marked {bounty.get('agent_access')} — review and submit manually if allowed."
+        )
+
     agent_dir = AGENTS_DIR / agent_id
     spec_path = agent_dir / "agent_spec.json"
     repo_dir = agent_dir / "repo"
@@ -1015,42 +1208,78 @@ def _prepare_pr_branch_sync(agent_id: str) -> dict[str, Any]:
     if not repo_slug or "/" not in repo_slug:
         raise RuntimeError("Missing GitHub repo slug in agent_spec.json.")
 
-    who = subprocess.run(["gh", "api", "user", "--jq", ".login"], capture_output=True, text=True, timeout=15)
-    if who.returncode != 0 or not who.stdout.strip():
+    # Security scan staged/patch diff BEFORE pushing to the user's PUBLIC GitHub fork
+    patch_file = agent_dir / "solution.patch"
+    patch_text = patch_file.read_text(encoding="utf-8", errors="ignore") if patch_file.is_file() else ""
+    sec_hits = scan_content_for_security_issues(patch_text)
+    if sec_hits:
+        raise RuntimeError("Security gate blocked public fork push: " + "; ".join(sec_hits))
+
+    who = _run_utf8(["gh", "api", "user", "--jq", ".login"], timeout=15)
+    gh_user = (who.stdout or "").strip()
+    if who.returncode != 0 or not gh_user:
         raise RuntimeError("GitHub CLI (`gh`) is not authenticated. Run `gh auth login` first.")
-    gh_user = who.stdout.strip()
     repo_name = repo_slug.split("/", 1)[1]
     default_branch = spec.get("default_branch") or "main"
     issue_num = spec.get("issue_number") or agent_id[-6:]
     branch_name = f"fix/bounty-{issue_num}-{agent_id[-4:]}"
 
-    fk = subprocess.run(["gh", "repo", "fork", repo_slug, "--clone=false"], capture_output=True, text=True, timeout=30)
-    if fk.returncode != 0 and "already exists" not in (fk.stderr or "").lower():
-        raise RuntimeError(f"Fork failed: {(fk.stderr or fk.stdout)[:200]}")
+    fk = _run_utf8(["gh", "repo", "fork", repo_slug, "--clone=false"], timeout=30)
+    fk_err = ((fk.stderr or "") + (fk.stdout or "")).strip()
+    if fk.returncode != 0 and "already exists" not in fk_err.lower():
+        raise RuntimeError(f"Fork failed: {fk_err[:200]}")
 
-    subprocess.run(["git", "-C", str(repo_dir), "checkout", "-B", branch_name], capture_output=True, text=True, timeout=15)
-    subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], capture_output=True, text=True, timeout=15)
+    _run_utf8(["git", "-C", str(repo_dir), "checkout", "-B", branch_name], timeout=15)
+    _run_utf8(["git", "-C", str(repo_dir), "add", "-A"], timeout=15)
+    staged_diff = _run_utf8(["git", "-C", str(repo_dir), "diff", "--cached"], timeout=20).stdout or ""
+    staged_hits = scan_content_for_security_issues(staged_diff)
+    if staged_hits:
+        raise RuntimeError("Security gate blocked commit/push: " + "; ".join(staged_hits))
+
     commit_msg = f"Fix #{issue_num}: {spec.get('bounty_title', 'bounty solution')[:65]}"
-    cm = subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", commit_msg], capture_output=True, text=True, timeout=15)
-    if cm.returncode != 0 and "nothing to commit" not in (cm.stdout + cm.stderr).lower():
-        raise RuntimeError(f"Git commit failed: {(cm.stderr or cm.stdout)[:200]}")
+    cm = _run_utf8(["git", "-C", str(repo_dir), "commit", "-m", commit_msg], timeout=15)
+    cm_out = (cm.stdout or "") + (cm.stderr or "")
+    if cm.returncode != 0 and "nothing to commit" not in cm_out.lower():
+        raise RuntimeError(f"Git commit failed: {cm_out.strip()[:200]}")
 
     fork_url = f"https://github.com/{gh_user}/{repo_name}.git"
-    subprocess.run(["git", "-C", str(repo_dir), "remote", "remove", "myfork"], capture_output=True, text=True, timeout=10)
-    subprocess.run(["git", "-C", str(repo_dir), "remote", "add", "myfork", fork_url], capture_output=True, text=True, timeout=10)
-    push = subprocess.run(["git", "-C", str(repo_dir), "push", "-u", "myfork", branch_name, "--force"], capture_output=True, text=True, timeout=45)
+    _run_utf8(["git", "-C", str(repo_dir), "remote", "remove", "myfork"], timeout=10)
+    _run_utf8(["git", "-C", str(repo_dir), "remote", "add", "myfork", fork_url], timeout=10)
+    push = _run_utf8(["git", "-C", str(repo_dir), "push", "-u", "myfork", branch_name, "--force"], timeout=45)
     if push.returncode != 0:
-        raise RuntimeError(f"Push to your fork failed: {(push.stderr or push.stdout)[:220]}")
+        raise RuntimeError(f"Push to your fork failed: {((push.stderr or push.stdout or '')).strip()[:220]}")
 
-    pr_title = quote(commit_msg)
-    compare_url = f"https://github.com/{repo_slug}/compare/{default_branch}...{gh_user}:{repo_name}:{branch_name}?expand=1&title={pr_title}"
+    claim_file = agent_dir / "PR_CLAIM_MESSAGE.md"
+    claim_text = claim_file.read_text(encoding="utf-8", errors="ignore") if claim_file.is_file() else ""
+
+    # Pre-fill BOTH title and body so the user only needs 1 click ("Create pull request") on GitHub!
+    pr_body_parts = [
+        f"Closes #{issue_num}" if str(issue_num).isdigit() else "",
+        "",
+        f"### Summary\n{spec.get('plan_summary', 'Targeted fix for the linked issue.')[:320]}",
+        f"\n### Checks\n- Static/Security verification: {'PASS' if agent.get('syntax_ok') else 'WARN'}\n- Review score: {agent.get('review_score', 0)}/100",
+    ]
+    if bounty.get("chain_match") == "matched" and bounty.get("payout_instructions"):
+        pr_body_parts.append(f"\n### Payout Claim ({bounty.get('currency', '')} / {bounty.get('network', '')})\n{bounty.get('payout_instructions')[:220]}")
+    pr_body_str = "\n".join(p for p in pr_body_parts if p is not None).strip()[:1150]
+
+    compare_url = (
+        f"https://github.com/{repo_slug}/compare/{default_branch}...{gh_user}:{repo_name}:{branch_name}"
+        f"?expand=1&title={quote(commit_msg)}&body={quote(pr_body_str)}"
+    )
     update_spawned_agent(agent_id, {"pr_compare_url": compare_url})
     log_event(
-        f"Pushed branch '{branch_name}' to your fork ({gh_user}/{repo_name}). Ready for your PR review!",
+        f"Security passed & pushed '{branch_name}' to {gh_user}/{repo_name}. Click 'Create pull request' on GitHub!",
         level="success",
         source="github_pr",
     )
-    return {"ok": True, "fork": f"{gh_user}/{repo_name}", "branch": branch_name, "pr_compare_url": compare_url}
+    return {
+        "ok": True,
+        "fork": f"{gh_user}/{repo_name}",
+        "branch": branch_name,
+        "pr_compare_url": compare_url,
+        "claim_message": claim_text,
+    }
 
 
 async def prepare_github_pr_branch(agent_id: str) -> dict[str, Any]:

@@ -1,70 +1,95 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Earn Autopilot — Autonomous Self-Improving Bounty Engine</title>
+  <title>Earn Autopilot</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
+
 <body>
   <header class="topbar">
     <div class="brand">
       <div class="brand-logo" aria-hidden="true">₹</div>
-      <div>
-        <h1>Earn Autopilot</h1>
-        <div class="sub">Auto-Scan &rarr; Clone Repo &rarr; 3-Round Self-Improving Code Loop &rarr; Live Auto-Tracker</div>
-      </div>
+      <h1>Earn Autopilot</h1>
+      <span id="live-status-line" class="status-chip">Connecting...</span>
     </div>
     <div class="top-controls">
-      <button id="btn-autopilot-toggle" type="button" class="pill green clickable" title="Toggle autonomous scanning and multi-round self-improving solver">
+      <button id="btn-autopilot-toggle" type="button" class="pill green clickable" title="Toggle auto-scan &amp; auto-solver">
         <span id="autopilot-dot" class="dot pulse"></span>
         <span id="autopilot-text">Autopilot ON</span>
       </button>
-      <button id="btn-next-batch" type="button" class="btn primary sm">Solve Next 2</button>
-      <button id="btn-sync-tracker" type="button" class="btn sm">Sync Trackers</button>
-      <span id="coindcx-pill" class="pill violet">CoinDCX: Tracking</span>
-      <span id="upi-pill" class="pill green">UPI: Loading...</span>
+      <button id="btn-autofork-toggle" type="button" class="pill clickable" title="Auto-push verified >=85 patches to your own fork only">
+        <span id="autofork-text">Auto-Fork: OFF</span>
+      </button>
+      <button id="btn-next-batch" type="button" class="btn primary sm">Solve 2</button>
+      <button id="btn-sync-tracker" type="button" class="btn sm">Sync</button>
       <button id="btn-stop-server" type="button" class="btn rose sm">Stop</button>
     </div>
   </header>
 
   <main class="container narrow">
-    <section class="kpi-grid compact-grid">
+    <div id="conn-error" class="error-banner hidden" role="alert"></div>
+    <div id="payment-alert-banner" class="payment-alert-banner hidden" role="status" aria-live="polite">
+      <span id="payment-alert-text"></span>
+      <button id="btn-dismiss-alerts" type="button" class="btn emerald sm">Dismiss</button>
+    </div>
+
+    <section class="kpi-grid">
       <div class="kpi-card">
-        <div class="kpi-label">Live Open Bounties</div>
+        <div class="kpi-label">Open</div>
         <div id="kpi-found" class="kpi-value">0</div>
       </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Autonomous Agents</div>
-        <div id="kpi-agents" class="kpi-value">0</div>
-      </div>
       <div class="kpi-card highlight">
-        <div class="kpi-label">Verified Patches</div>
+        <div class="kpi-label">Ready</div>
         <div id="kpi-ready" class="kpi-value">0</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">Tracked Payouts</div>
+        <div class="kpi-label">Done / Fail</div>
+        <div id="kpi-agents" class="kpi-value">0 / 0</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Earned</div>
         <div id="kpi-earned" class="kpi-value earnings">₹0</div>
       </div>
     </section>
 
-    <section class="bank-banner">
-      <div><strong>Auto-Tracked Crypto (Read-Only):</strong> <span id="wallet-live-summary">Checking Bitcoin, Ethereum &amp; BSC RPCs...</span></div>
-      <div><strong>Direct UPI (INR):</strong> <code id="banner-upi">set in .env</code> &bull; <strong>CoinDCX ERC-20/BSC:</strong> <code id="banner-evm">set in .env</code> &bull; <strong>BTC:</strong> <code id="banner-btc">set in .env</code></div>
+    <section class="wallet-strip">
+      <div id="wallet-live-summary" class="wallet-balances">Syncing balances...</div>
+      <div class="wallet-actions">
+        <button id="btn-copy-upi" type="button" class="btn sm">Copy UPI</button>
+        <button id="btn-copy-evm" type="button" class="btn sm">Copy EVM</button>
+        <button id="btn-copy-btc" type="button" class="btn sm">Copy BTC</button>
+        <button id="btn-toggle-logs" type="button" class="btn sm">Logs (<span id="log-count">0</span>)</button>
+      </div>
     </section>
+
+    <section id="full-log-panel" class="panel drawer-panel hidden">
+      <div class="meta-line">
+        <span id="best-model-line">Best model: —</span>
+        <span id="extra-nets-line">Networks: —</span>
+      </div>
+      <div id="leaderboard-box" class="leaderboard-grid"></div>
+      <div id="log-list" class="log-list"></div>
+    </section>
+
+    <nav class="filter-bar" aria-label="Filter bounties">
+      <button type="button" class="filter-pill active" data-view="solved">Ready</button>
+      <button type="button" class="filter-pill" data-view="all">All</button>
+      <button type="button" class="filter-pill" data-view="matched">Crypto / INR</button>
+      <button type="button" class="filter-pill" data-view="working">Solving</button>
+      <button type="button" class="filter-pill" data-view="highwin">High Win</button>
+      <button type="button" class="filter-pill" data-view="failed">Failed</button>
+    </nav>
 
     <section id="approval-feed" class="approval-feed">
-      <div class="panel muted-text">Autopilot is scanning bounties, cloning repos, and running multi-round self-improvement...</div>
+      <div class="panel muted-text">Loading...</div>
     </section>
-
-    <details class="log-drawer">
-      <summary>Live Autopilot Log (<span id="log-count">0</span>) &amp; Model Performance Leaderboard</summary>
-      <div id="leaderboard-box" class="leaderboard-grid mt-14"></div>
-      <div id="log-list" class="log-list mt-14"></div>
-    </details>
   </main>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/static/app.js"></script>
 </body>
+
 </html>
