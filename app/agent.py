@@ -669,14 +669,26 @@ async def _run_cross_model_critic(
             temperature=0.15,
         )
         parsed = _parse_json_response(res["text"])
-        score = max(0, min(100, int(parsed.get("merge_readiness_score") or 75)))
+        raw_score = parsed.get("merge_readiness_score")
+        if raw_score is None or raw_score == "":
+            score = 0
+        else:
+            try:
+                score = max(0, min(100, int(raw_score)))
+            except (TypeError, ValueError):
+                score = 0
         issues = parsed.get("issues_found") or []
         if not isinstance(issues, list):
             issues = [str(issues)]
-        verdict = str(parsed.get("verdict") or "Reviewed by independent critic.").strip()
+        verdict = str(parsed.get("verdict") or "Critic returned no verdict.").strip()
         v_low = verdict.lower()
-        if any(k in v_low for k in ("reject", "spoof", "cheat", "bypass", "do not submit", "fake")):
-            score = min(score, 40)
+        reject_terms = (
+            "reject", "spoof", "cheat", "bypass", "do not submit", "fake",
+            "unmergeable", "not mergeable", "do not merge", "does not solve",
+            "completely absent", "wrong file path", "not ready",
+        )
+        if any(k in v_low for k in reject_terms):
+            score = min(score, 30)
         return {
             "score": score,
             "verdict": verdict,
@@ -685,10 +697,10 @@ async def _run_cross_model_critic(
         }
     except Exception as exc:
         return {
-            "score": 78,
-            "verdict": f"Critic fallback ({str(exc)[:80]}).",
-            "issues": [],
-            "critic_route": "fallback",
+            "score": 0,
+            "verdict": f"Critic check failed ({str(exc)[:80]}) — manual review required.",
+            "issues": ["Independent critic unavailable; PR gate kept closed."],
+            "critic_route": "error",
         }
 
 
@@ -1341,9 +1353,11 @@ def _prepare_pr_branch_sync(agent_id: str) -> dict[str, Any]:
     if trap_reason:
         raise RuntimeError(f"Trap/Honeypot Shield blocked push: {trap_reason}")
 
-    # Security scan staged/patch diff BEFORE pushing to the user's PUBLIC GitHub fork
+    # Security scan & non-empty patch requirement BEFORE pushing to the user's PUBLIC GitHub fork
     patch_file = agent_dir / "solution.patch"
-    patch_text = patch_file.read_text(encoding="utf-8", errors="ignore") if patch_file.is_file() else ""
+    patch_text = patch_file.read_text(encoding="utf-8", errors="ignore").strip() if patch_file.is_file() else ""
+    if not patch_text:
+        raise RuntimeError("No real repo diff (solution.patch is missing/empty) — cannot open a PR without code changes.")
     sec_hits = scan_content_for_security_issues(patch_text)
     if sec_hits:
         raise RuntimeError("Security gate blocked public fork push: " + "; ".join(sec_hits))

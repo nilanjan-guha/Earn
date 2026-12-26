@@ -270,7 +270,8 @@ function render() {
           if (ag && ag.status === "completed") {
             const isOpen = openPatches.has(ag.id);
             const isConfirmOpen = confirmSubmitOpen.has(ag.id);
-            const prAllowed = Boolean(ag.repo_cloned && ag.syntax_ok && score >= 70 && !restricted);
+            const hasRealPatch = Array.isArray(ag.files_created) && ag.files_created.includes("solution.patch");
+            const prAllowed = Boolean(ag.repo_cloned && hasRealPatch && ag.syntax_ok && score >= 70 && !restricted);
             const prUrl = safeUrl(ag.pr_compare_url);
             const alreadySubmitted = prUrl && prUrl.includes("/pull/");
             const primaryBtn = alreadySubmitted
@@ -278,7 +279,7 @@ function render() {
               : prAllowed
               ? `<button type="button" class="btn sm emerald" data-open-submit="${esc(ag.id)}">Review &amp; Submit PR</button>`
               : ag.repo_cloned
-              ? `<button type="button" class="btn sm" disabled>Blocked</button>`
+              ? `<button type="button" class="btn sm" disabled title="Requires real solution.patch, syntax OK, Critic >= 70, no NO-AI policy">Blocked (No Valid Patch)</button>`
               : `<button type="button" class="btn sm primary" data-copy-claim="${esc(ag.id)}">Copy Claim</button>`;
 
             actionsHtml = `
@@ -334,7 +335,7 @@ function render() {
                   <span class="pill ${winCls}">Win ${winScore}%</span>
                   ${isClaimed ? `<span class="pill rose">CLAIMED</span>` : ""}
                   ${restricted ? `<span class="pill amber">${esc(acc.replace("_", " "))}</span>` : ""}
-                  ${ag?.status === "completed" && ag.syntax_ok && score >= 70 && !restricted ? `<span class="pill green">SAFE</span>` : ""}
+                  ${ag?.status === "completed" && Array.isArray(ag.files_created) && ag.files_created.includes("solution.patch") && ag.syntax_ok && score >= 70 && !restricted ? `<span class="pill green">SAFE</span>` : ""}
                 </div>
                 ${statusPill(b.status)}
               </div>

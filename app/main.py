@@ -603,13 +603,12 @@ async def view_agent_patch(agent_id: str):
     agent = get_spawned_agent(agent_id)
     if not agent:
         raise HTTPException(status_code=404, detail="Agent not found")
-    patch_file = AGENTS_DIR / agent_id / "solution.patch"
-    if patch_file.is_file():
-        return PlainTextResponse(patch_file.read_text(encoding="utf-8", errors="replace"))
-    pr_file = AGENTS_DIR / agent_id / "PR_CLAIM_MESSAGE.md"
-    if pr_file.is_file():
-        return PlainTextResponse(pr_file.read_text(encoding="utf-8", errors="replace"))
-    raise HTTPException(status_code=404, detail="No patch generated for this agent")
+    patch_file = (AGENTS_DIR / agent_id / "solution.patch").resolve()
+    if patch_file.is_relative_to(AGENTS_DIR.resolve()) and patch_file.is_file():
+        txt = patch_file.read_text(encoding="utf-8", errors="replace").strip()
+        if txt:
+            return PlainTextResponse(txt)
+    raise HTTPException(status_code=404, detail="No repo diff generated (solution.patch missing/empty) — do not submit as PR.")
 
 
 class SubmitPrRequest(BaseModel):
