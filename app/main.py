@@ -15,9 +15,11 @@ from pydantic import BaseModel, Field
 
 from app.agent import (
     build_upi_uri,
+    cleanup_agent_workspaces,
     generate_invoice_html,
     generate_upi_qr_png,
     prepare_github_pr_branch,
+    remove_agent_workspace,
     spawn_specialist_agent_for_bounty,
     submit_github_pr,
 )
@@ -44,6 +46,7 @@ from app.db import (
     purge_non_bounty_jobs,
     purge_trap_and_honeypot_bounties,
     recover_stale_jobs_and_agents,
+    reset_stale_telemetry,
     update_job,
     upsert_discovered_job,
     utc_now,
@@ -128,32 +131,47 @@ async def _run_autopilot_solve_batch(max_count: int = 2) -> int:
     solved = 0
     sem = asyncio.Semaphore(2)
     try:
+        def _eligible(b: dict[str, Any], require_crypto_match: bool) -> bool:
+            if b.get("scam_risk") == "high":
+                return False
+            if b.get("source") not in {"github_bounty", "superteam_bounty", "devpost_challenge", "custom"}:
+                return False
+            if require_crypto_match and b.get("chain_match") == "usd_only":
+                return False
+            if str(b.get("competition_note") or "").startswith("ASSIGNED to @"):
+                return False
+            if int(b.get("retry_count") or 0) >= 2:
+                return False
+            existing = get_agents_for_bounty(b["id"])
+            if any(a["status"] in {"spawning", "analyzing", "coding", "completed"} for a in existing):
+                return False
+            return True
+
         candidates = [
-            b
-            for b in list_jobs(status="discovered", source="all", limit=80)
-            if b.get("scam_risk") != "high"
-            and b.get("source") in {"github_bounty", "superteam_bounty", "devpost_challenge", "custom"}
-            and b.get("chain_match") != "usd_only"
-            and not str(b.get("competition_note") or "").startswith("ASSIGNED to @")
-            and not get_agents_for_bounty(b["id"])
+            b for b in list_jobs(status="discovered", source="all", limit=100) if _eligible(b, True)
         ][:max_count]
         if not candidates:
             candidates = [
-                b
-                for b in list_jobs(status="discovered", source="all", limit=80)
-                if b.get("scam_risk") != "high"
-                and b.get("source") in {"github_bounty", "superteam_bounty", "devpost_challenge", "custom"}
-                and not str(b.get("competition_note") or "").startswith("ASSIGNED to @")
-                and not get_agents_for_bounty(b["id"])
+                b for b in list_jobs(status="discovered", source="all", limit=100) if _eligible(b, False)
             ][:max_count]
 
         async def _solve_one(bounty: dict[str, Any]) -> int:
             async with sem:
                 try:
+                    # Rotate provider on retry so a failed bounty tries a DIFFERENT model family!
+                    prev_prov = str(bounty.get("route_used") or "").lower()
+                    retries = int(bounty.get("retry_count") or 0)
+                    if retries >= 1:
+                        next_prov = "gemini" if "abliteration" in prev_prov or not prev_prov else "abliteration"
+                        next_mode = "coding" if next_prov == "gemini" else "unrestricted"
+                    else:
+                        next_prov = "auto"
+                        next_mode = "unrestricted"
+
                     res = await spawn_specialist_agent_for_bounty(
                         bounty_id=bounty["id"],
-                        task_mode="unrestricted",
-                        provider_override="auto",
+                        task_mode=next_mode,
+                        provider_override=next_prov,
                         skip_if_claimed=True,
                     )
                     if res.get("skipped"):
@@ -199,6 +217,7 @@ async def _trigger_bounty_scan(sources: list[str] | None = None) -> dict[str, An
     try:
         res = await run_bounty_scan(sources=sources)
         _backfill_bounty_currencies()
+        cleanup_agent_workspaces()
         await sync_upstream_bounty_statuses(max_checks=8)
         await fetch_wallet_tracker(force=False)
         orch.last_scan_at = utc_now()
@@ -231,6 +250,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     removed = purge_non_bounty_jobs()
     noise_removed = purge_noise_bounties()
     traps_removed = purge_trap_and_honeypot_bounties()
+    reset_stale_telemetry()
+    cleanup_agent_workspaces()
     _backfill_bounty_currencies()
     if rec_jobs or rec_agents:
         log_event(
@@ -667,6 +688,11 @@ async def add_custom_bounty(payload: CustomBountyRequest):
     return {"bounty": bounty}
 
 
+@app.post("/api/agents/cleanup")
+async def cleanup_agents_endpoint():
+    return cleanup_agent_workspaces()
+
+
 @app.post("/api/bounties/{bounty_id}/status")
 async def change_bounty_status(bounty_id: str, payload: JobStatusUpdate):
     bounty = get_job(bounty_id)
@@ -684,6 +710,8 @@ async def change_bounty_status(bounty_id: str, payload: JobStatusUpdate):
                 job_id=bounty_id,
             )
             log_event(f"Recorded ₹{amt:,.2f} payout for '{bounty['title'][:50]}'!", level="success", source="upi")
+        for ag in get_agents_for_bounty(bounty_id):
+            remove_agent_workspace(ag["id"], repo_only=False)
     return {"bounty": update_job(bounty_id, updates)}
 
 

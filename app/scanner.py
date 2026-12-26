@@ -254,6 +254,8 @@ NOISE_TITLE_PATTERNS = (
     "[proposal]",
     "[payout]",
     "ops digest",
+    "daily report",
+    "bounty radar",
     "[bounty claim]",
     "digest —",
 )

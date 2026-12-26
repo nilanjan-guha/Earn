@@ -480,7 +480,8 @@ def _build_route_plan(
             ("abliteration", model_override or default_for("abliteration")),
             ("gemini", default_for("gemini")),
             ("abliteration", "abliterated-model-large-flash-v2"),
-            ("cloudflare", default_for("cloudflare")),
+            ("gemini", "gemini-4-neon"),
+            ("cloudflare", "@cf/qwen/qwen2.5-coder-32b-instruct"),
             ("openrouter", default_for("openrouter")),
         ]
     if mode == "fast_triage":
@@ -509,7 +510,7 @@ def _build_route_plan(
     return [
         ("gemini", model_override or default_for("gemini")),
         ("abliteration", "abliterated-model-large-flash-v2"),
-        ("cloudflare", default_for("cloudflare")),
+        ("cloudflare", "@cf/qwen/qwen2.5-coder-32b-instruct"),
         ("openrouter", default_for("openrouter")),
     ]
 

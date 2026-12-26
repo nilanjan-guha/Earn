@@ -9,6 +9,7 @@ import json
 import os
 import py_compile
 import re
+import shutil
 import subprocess
 import time
 import zipfile
@@ -28,8 +29,10 @@ from app.scanner import detect_trap_or_injection
 from app.db import (
     add_ledger_entry,
     create_spawned_agent,
+    delete_spawned_agent_row,
     get_job,
     get_spawned_agent,
+    list_spawned_agents,
     log_event,
     record_model_telemetry,
     update_job,
@@ -1192,6 +1195,9 @@ async def spawn_specialist_agent_for_bounty(
             },
         )
 
+        if not patch_txt and repo_ctx.get("cloned"):
+            raise RuntimeError(f"Model produced no repo file edits (Critic {critic['score']}/100) — retrying with alternate model.")
+
         log_event(
             f"Specialist '{agent_name}' finished ({progression}) | Syntax={'OK' if syntax_ok else 'WARN'} | ZIP ready.",
             level="success",
@@ -1209,10 +1215,85 @@ async def spawn_specialist_agent_for_bounty(
             "improvement_history": improvement_history,
         }
     except Exception as exc:
-        update_spawned_agent(agent_id, {"status": "failed", "error_text": str(exc)[:300]})
-        update_job(bounty_id, {"status": "discovered"})
-        log_event(f"Specialist Agent [{agent_id}] error: {exc}", level="error", source=agent_id)
+        retries = int((get_job(bounty_id) or {}).get("retry_count") or 0) + 1
+        last_prov = (last_solve_res.get("provider") or provider_override or "") if "last_solve_res" in locals() else provider_override
+        update_job(
+            bounty_id,
+            {
+                "status": "discovered" if retries < 2 else "failed",
+                "retry_count": retries,
+                "route_used": last_prov,
+            },
+        )
+        freed = remove_agent_workspace(agent_id, repo_only=False)
+        delete_spawned_agent_row(agent_id)
+        log_event(
+            f"Agent [{agent_id}] failed (attempt {retries}/2, auto-removed, {freed:.1f} MB freed): {str(exc)[:140]}",
+            level="warn",
+            source="cleanup",
+        )
         raise
+
+
+def remove_agent_workspace(agent_id: str, repo_only: bool = False) -> float:
+    """Safely delete an agent's workspace (or just heavy repo/) from AGENTS_DIR. Returns MB freed."""
+    if not re.fullmatch(r"agent_[a-zA-Z0-9]+", str(agent_id or "")):
+        return 0.0
+    root = AGENTS_DIR.resolve()
+    target = (root / agent_id).resolve()
+    if repo_only:
+        target = (target / "repo").resolve()
+    if not target.is_relative_to(root) or not target.exists():
+        return 0.0
+    freed = 0.0
+    try:
+        freed = sum(f.stat().st_size for f in target.rglob("*") if f.is_file()) / (1024 * 1024)
+    except OSError:
+        pass
+    shutil.rmtree(target, ignore_errors=True)
+    return round(freed, 2)
+
+
+def cleanup_agent_workspaces() -> dict[str, Any]:
+    """
+    Reclaim disk space & clear stale/finished agents automatically so new agents have room:
+    - failed agents -> remove entire workspace folder + DB row
+    - paid / closed_upstream bounties -> remove entire workspace folder + DB row
+    - submitted bounties -> remove heavy cloned repo/ only (keep patch/zip/claim files)
+    - orphaned folders in agents/ not tied to any live/ready/submitted agent -> delete
+    """
+    agents = list_spawned_agents(limit=300)
+    keep_full: set[str] = set()
+    removed_rows = 0
+    freed_mb = 0.0
+    for ag in agents:
+        ag_id = ag["id"]
+        bounty = get_job(ag["bounty_id"])
+        b_status = (bounty or {}).get("status", "closed_upstream")
+        if ag["status"] == "failed" or b_status in {"paid", "closed_upstream"} or not bounty:
+            freed_mb += remove_agent_workspace(ag_id, repo_only=False)
+            removed_rows += delete_spawned_agent_row(ag_id)
+        elif b_status == "submitted":
+            freed_mb += remove_agent_workspace(ag_id, repo_only=True)
+            keep_full.add(ag_id)
+        else:
+            keep_full.add(ag_id)
+
+    orphan_dirs = 0
+    if AGENTS_DIR.is_dir():
+        for d in AGENTS_DIR.iterdir():
+            if d.is_dir() and re.fullmatch(r"agent_[a-zA-Z0-9]+", d.name) and d.name not in keep_full:
+                freed_mb += remove_agent_workspace(d.name, repo_only=False)
+                orphan_dirs += 1
+
+    freed_mb = round(freed_mb, 1)
+    if removed_rows or orphan_dirs:
+        log_event(
+            f"Auto-cleanup removed {removed_rows} finished/failed agent(s) & {orphan_dirs} orphan workspace(s) ({freed_mb} MB freed).",
+            level="info",
+            source="cleanup",
+        )
+    return {"removed_rows": removed_rows, "orphan_dirs": orphan_dirs, "freed_mb": freed_mb}
 
 
 def _check_fork_state_sync(gh_user: str, candidate_name: str, repo_slug: str) -> str:
@@ -1461,7 +1542,8 @@ def _submit_pr_direct_sync(agent_id: str, confirm_reviewed: bool = False) -> dic
     update_spawned_agent(agent_id, {"pr_compare_url": pr_url})
     if agent.get("bounty_id"):
         update_job(agent["bounty_id"], {"status": "submitted"})
-    log_event(f"PR submitted directly from your account: {pr_url}", level="success", source="github_pr")
+    remove_agent_workspace(agent_id, repo_only=True)
+    log_event(f"PR submitted directly from your account ({pr_url}); cloned repo/ cleaned up.", level="success", source="github_pr")
     return {
         "ok": True,
         "pr_url": pr_url,

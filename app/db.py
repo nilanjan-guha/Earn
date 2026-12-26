@@ -161,6 +161,7 @@ def init_db() -> None:
             ("competition_note", "TEXT DEFAULT ''"),
             ("agent_access", "TEXT DEFAULT 'CHECK_RULES'"),
             ("pr_checklist", "TEXT DEFAULT ''"),
+            ("retry_count", "INTEGER DEFAULT 0"),
         ]:
             if col not in job_cols:
                 conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
@@ -207,6 +208,8 @@ def purge_noise_bounties() -> int:
                   OR LOWER(title) LIKE '%[proposal]%'
                   OR LOWER(title) LIKE '%[payout]%'
                   OR LOWER(title) LIKE '%ops digest%'
+                  OR LOWER(title) LIKE '%daily report%'
+                  OR LOWER(title) LIKE '%bounty radar%'
                   OR LOWER(title) LIKE '%[bounty claim]%'
                   OR LOWER(title) LIKE '% proposal'
                   OR budget_text LIKE '0.0000%'
@@ -446,6 +449,7 @@ def update_job(job_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
         "payout_instructions",
         "agent_access",
         "pr_checklist",
+        "retry_count",
     }
     clean: dict[str, Any] = {}
     for k, v in fields.items():
@@ -560,6 +564,21 @@ def get_spawned_agent(agent_id: str) -> dict[str, Any] | None:
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM spawned_agents WHERE id = ?", (agent_id,)).fetchone()
     return _row_to_agent(row) if row else None
+
+
+def delete_spawned_agent_row(agent_id: str) -> int:
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM spawned_agents WHERE id = ?", (agent_id,))
+        return cur.rowcount or 0
+
+
+def reset_stale_telemetry() -> int:
+    """Clear pre-fix telemetry rows polluted by the old Critic 0->75 fallback bug."""
+    with get_conn() as conn:
+        cur = conn.execute(
+            "DELETE FROM model_telemetry WHERE provider = 'cloudflare' AND model = '@cf/meta/llama-3.1-8b-instruct'"
+        )
+        return cur.rowcount or 0
 
 
 def list_spawned_agents(limit: int = 80) -> list[dict[str, Any]]:
