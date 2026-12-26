@@ -5,6 +5,7 @@ let toastTimer = null;
 let activeView = "solved";
 let showFullLogs = false;
 const openPatches = new Set();
+const confirmSubmitOpen = new Set();
 
 function esc(str) {
   return String(str ?? "")
@@ -265,14 +266,17 @@ function render() {
 
           let actionsHtml = "";
           let patchBoxHtml = "";
+          let confirmBoxHtml = "";
           if (ag && ag.status === "completed") {
             const isOpen = openPatches.has(ag.id);
+            const isConfirmOpen = confirmSubmitOpen.has(ag.id);
             const prAllowed = Boolean(ag.repo_cloned && ag.syntax_ok && score >= 70 && !restricted);
             const prUrl = safeUrl(ag.pr_compare_url);
-            const primaryBtn = prUrl
-              ? `<a class="btn sm emerald" href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">Create PR ↗</a>`
+            const alreadySubmitted = prUrl && prUrl.includes("/pull/");
+            const primaryBtn = alreadySubmitted
+              ? `<a class="btn sm violet" href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">PR Opened ↗</a>`
               : prAllowed
-              ? `<button type="button" class="btn sm emerald" data-oneclick-pr="${esc(ag.id)}">1-Click PR &amp; Claim</button>`
+              ? `<button type="button" class="btn sm emerald" data-open-submit="${esc(ag.id)}">Review &amp; Submit PR</button>`
               : ag.repo_cloned
               ? `<button type="button" class="btn sm" disabled>Blocked</button>`
               : `<button type="button" class="btn sm primary" data-copy-claim="${esc(ag.id)}">Copy Claim</button>`;
@@ -290,6 +294,18 @@ function render() {
                 </div>
               </div>
             `;
+            confirmBoxHtml = isConfirmOpen
+              ? `
+              <div class="confirm-strip">
+                <span>Submit verified PR to <strong>${esc(b.company || "repo")}</strong> from your GitHub account? (Shield + Secret Scan ON)</span>
+                <div class="action-group">
+                  <button type="button" class="btn sm emerald" data-confirm-submit="${esc(ag.id)}">Confirm &amp; Submit PR</button>
+                  <button type="button" class="btn sm" data-oneclick-pr="${esc(ag.id)}">Open on GitHub</button>
+                  <button type="button" class="btn sm" data-cancel-submit="${esc(ag.id)}">Cancel</button>
+                </div>
+              </div>
+            `
+              : "";
             patchBoxHtml = `<pre id="patch-box-${esc(ag.id)}" class="inline-patch ${isOpen ? "" : "hidden"}">Loading...</pre>`;
           } else if (b.status === "working") {
             actionsHtml = `
@@ -325,6 +341,7 @@ function render() {
               <h2 class="card-title">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(b.title)} ↗</a>` : esc(b.title)}</h2>
               ${warnHtml}
               ${actionsHtml}
+              ${confirmBoxHtml}
               ${patchBoxHtml}
             </article>
           `;
@@ -358,6 +375,46 @@ function render() {
     });
   });
 
+  feed.querySelectorAll("[data-open-submit]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const agId = btn.dataset.openSubmit || "";
+      confirmSubmitOpen.add(agId);
+      openPatches.add(agId);
+      render();
+    });
+  });
+
+  feed.querySelectorAll("[data-cancel-submit]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      confirmSubmitOpen.delete(btn.dataset.cancelSubmit || "");
+      render();
+    });
+  });
+
+  feed.querySelectorAll("[data-confirm-submit]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const agId = btn.dataset.confirmSubmit || "";
+      btn.disabled = true;
+      btn.textContent = "Submitting PR...";
+      try {
+        const res = await api(`/api/agents/${encodeURIComponent(agId)}/submit-pr`, {
+          method: "POST",
+          body: JSON.stringify({ confirm_reviewed: true }),
+        });
+        if (res.claim_message) {
+          await navigator.clipboard.writeText(res.claim_message).catch(() => {});
+        }
+        confirmSubmitOpen.delete(agId);
+        toast(`PR submitted directly! Claim message copied.`, 5000);
+        await refresh();
+      } catch (err) {
+        toast(`Blocked: ${err.message}`, 5500);
+        btn.disabled = false;
+        btn.textContent = "Confirm & Submit PR";
+      }
+    });
+  });
+
   feed.querySelectorAll("[data-oneclick-pr]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const agId = btn.dataset.oneclickPr || "";
@@ -368,14 +425,15 @@ function render() {
         if (res.claim_message) {
           await navigator.clipboard.writeText(res.claim_message).catch(() => {});
         }
+        confirmSubmitOpen.delete(agId);
         const prHref = safeUrl(res.pr_compare_url);
         if (prHref) window.open(prHref, "_blank", "noopener,noreferrer");
-        toast("Pushed branch + copied claim text. Click 'Create pull request' on GitHub.", 5000);
+        toast("Branch pushed + claim copied. Click 'Create pull request' on GitHub.", 5000);
         await refresh();
       } catch (err) {
         toast(`Blocked: ${err.message}`, 5500);
         btn.disabled = false;
-        btn.textContent = "1-Click PR & Claim";
+        btn.textContent = "Open on GitHub";
       }
     });
   });

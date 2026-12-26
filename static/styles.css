@@ -278,6 +278,20 @@ a:hover { text-decoration: underline; }
   overflow-y: auto;
   color: #dbeafe;
 }
+.confirm-strip {
+  margin-top: 9px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(16, 185, 129, 0.55);
+  background: rgba(16, 185, 129, 0.08);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: #d1fae5;
+}
 
 .error-banner {
   background: rgba(244, 63, 94, 0.16);

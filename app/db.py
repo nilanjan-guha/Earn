@@ -216,6 +216,41 @@ def purge_noise_bounties() -> int:
         return cur.rowcount or 0
 
 
+def purge_trap_and_honeypot_bounties() -> int:
+    """Remove known honeypot, quarantine, aggregator-mirror, and prompt-injection trap listings (never deletes paid records)."""
+    with get_conn() as conn:
+        ids = [
+            r["id"]
+            for r in conn.execute(
+                """
+                SELECT id FROM jobs
+                WHERE status != 'paid'
+                  AND (
+                      LOWER(company) LIKE '%wholetroutmedia%'
+                      OR LOWER(company) LIKE '%ies-boilerroom%'
+                      OR LOWER(company) LIKE '%quarantine%'
+                      OR LOWER(company) LIKE '%conformance-relay%'
+                      OR LOWER(company) LIKE '%honeypot%'
+                      OR LOWER(company) LIKE '%bounty-plaza%'
+                      OR LOWER(company) LIKE '%bot-trap%'
+                      OR LOWER(company) LIKE '%agent-trap%'
+                      OR LOWER(title) LIKE '%recount_grimm_%'
+                      OR LOWER(title) LIKE '%recount_bot_fable%'
+                      OR LOWER(description) LIKE '%twin_vault_commit_pin%'
+                      OR LOWER(description) LIKE '%epoch_stride_matrix%'
+                      OR LOWER(description) LIKE '%clearing window%'
+                  )
+                """
+            ).fetchall()
+        ]
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        conn.execute(f"DELETE FROM spawned_agents WHERE bounty_id IN ({placeholders})", ids)
+        cur = conn.execute(f"DELETE FROM jobs WHERE id IN ({placeholders})", ids)
+        return cur.rowcount or 0
+
+
 def recover_stale_jobs_and_agents() -> tuple[int, int]:
     """Recover jobs/agents left stuck in working/coding after a crash or server restart."""
     now = utc_now()

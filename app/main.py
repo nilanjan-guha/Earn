@@ -19,6 +19,7 @@ from app.agent import (
     generate_upi_qr_png,
     prepare_github_pr_branch,
     spawn_specialist_agent_for_bounty,
+    submit_github_pr,
 )
 from app.ai_router import check_providers_health, generate_ai_response, list_all_models
 from app.config import AGENTS_DIR, BASE_DIR, get_public_config, get_runtime_config, update_env_values
@@ -41,6 +42,7 @@ from app.db import (
     mark_payment_alerts_seen,
     purge_noise_bounties,
     purge_non_bounty_jobs,
+    purge_trap_and_honeypot_bounties,
     recover_stale_jobs_and_agents,
     update_job,
     upsert_discovered_job,
@@ -228,6 +230,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     rec_jobs, rec_agents = recover_stale_jobs_and_agents()
     removed = purge_non_bounty_jobs()
     noise_removed = purge_noise_bounties()
+    traps_removed = purge_trap_and_honeypot_bounties()
     _backfill_bounty_currencies()
     if rec_jobs or rec_agents:
         log_event(
@@ -235,8 +238,12 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             level="warn",
             source="system",
         )
-    if removed or noise_removed:
-        log_event(f"Purged {removed} non-bounty & {noise_removed} unfunded/proposal noise listings.", level="info", source="system")
+    if removed or noise_removed or traps_removed:
+        log_event(
+            f"Shield cleanup: purged {removed} non-bounty, {noise_removed} unfunded/proposal, {traps_removed} honeypot/trap listings.",
+            level="info",
+            source="shield",
+        )
     log_event("Autopilot Bounty Engine started (Find -> Analyze -> Spawn Agent -> Solve -> Ready for Review).", level="info", source="system")
     orch._task = asyncio.create_task(_background_scout_loop())
     try:
@@ -605,10 +612,24 @@ async def view_agent_patch(agent_id: str):
     raise HTTPException(status_code=404, detail="No patch generated for this agent")
 
 
+class SubmitPrRequest(BaseModel):
+    confirm_reviewed: bool = False
+
+
 @app.post("/api/agents/{agent_id}/prepare-pr")
 async def prepare_pr_endpoint(agent_id: str):
     try:
         return await prepare_github_pr_branch(agent_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/agents/{agent_id}/submit-pr")
+async def submit_pr_endpoint(agent_id: str, payload: SubmitPrRequest):
+    try:
+        return await submit_github_pr(agent_id, confirm_reviewed=payload.confirm_reviewed)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:

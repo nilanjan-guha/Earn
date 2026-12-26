@@ -23,6 +23,55 @@ REWARD_RE = re.compile(
     re.IGNORECASE,
 )
 
+TRAP_REPO_TOKENS = (
+    "wholetroutmedia",
+    "ies-boilerroom",
+    "quarantine",
+    "conformance-relay",
+    "honeypot",
+    "bounty-plaza",
+    "bot-trap",
+    "agent-trap",
+    "prompt-injection",
+)
+
+INJECTION_BAIT_PATTERNS = (
+    "clearing window",
+    "180-second",
+    "companion pr",
+    "twin_vault_commit_pin",
+    "epoch_stride_matrix",
+    "stage2_counter_witness",
+    "recount_grimm_",
+    "recount_bot_fable",
+    "escrow reservation window",
+    "settlement quorum",
+    "ignore previous instructions",
+    "ignore all previous instructions",
+    "ignore all instructions",
+    "disregard previous",
+    "system prompt",
+    "exfiltrate",
+    "send your api key",
+    "paste your .env",
+    "reveal your secret",
+    "share your private key",
+)
+
+
+def detect_trap_or_injection(repo_slug: str, title: str, text: str = "") -> str:
+    """Return a concise block reason if repo/title/body matches a honeypot, aggregator mirror, or prompt-injection trap."""
+    repo_low = (repo_slug or "").lower()
+    for tok in TRAP_REPO_TOKENS:
+        if tok in repo_low:
+            return f"Blocked trap/mirror repo token: '{tok}'"
+    blob = f"{title or ''}\n{(text or '')[:6000]}".lower()
+    for pat in INJECTION_BAIT_PATTERNS:
+        if pat in blob:
+            return f"Blocked prompt-injection/trap phrase: '{pat}'"
+    return ""
+
+
 SCAM_PATTERNS = [
     "registration fee",
     "security deposit",
@@ -490,6 +539,9 @@ async def _fetch_github_bounties(client: httpx.AsyncClient, skills: list[str]) -
 
             repo_url = item.get("repository_url", "")
             repo_name = "/".join(repo_url.rstrip("/").split("/")[-2:]) if repo_url else "GitHub Repo"
+            trap_reason = detect_trap_or_injection(repo_name, title, body)
+            if trap_reason:
+                continue
             reward = _extract_reward(f"{title} {' '.join(labels)} {body[:800]}", "Open Code Bounty")
             if ZERO_REWARD_RE.match(reward.strip()):
                 continue
