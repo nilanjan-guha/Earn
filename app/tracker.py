@@ -330,7 +330,7 @@ async def sync_upstream_bounty_statuses(max_checks: int = 12) -> dict[str, Any]:
         if my_login:
             watch_list = [
                 b
-                for b in list_jobs(status="all", source="github_bounty", limit=120)
+                for b in list_jobs(status="all", source="github_bounty", limit=500)
                 if b.get("status") in {"discovered", "working", "ready_for_review"}
                 and GH_ISSUE_RE.match(b.get("url") or "")
                 and (
@@ -339,7 +339,7 @@ async def sync_upstream_bounty_statuses(max_checks: int = 12) -> dict[str, Any]:
                     or "activated for you" in str(b.get("competition_note") or "").lower()
                     or "crust" in str(b.get("company") or "").lower()
                 )
-            ][:8]
+            ][:16]
             approve_words = ("activated", "go ahead", "approved", "assigned", "you can start", "proceed", "slot confirmed", "green light")
             deny_words = ("not activated", "already taken", "slot is full", "cannot activate", "wait for", "declined")
             async with httpx.AsyncClient(timeout=10.0, headers=headers) as wc:
