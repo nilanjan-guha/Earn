@@ -784,6 +784,46 @@ class SubmitPrRequest(BaseModel):
     confirm_reviewed: bool = False
 
 
+@app.get("/api/x/verify")
+async def verify_x_post_live(url: str = Query(..., min_length=15, max_length=240)):
+    """Verify a public X/Twitter post URL is live via official publish.x.com oEmbed (no API key or scraping)."""
+    import re as _re
+    import httpx as _httpx
+
+    clean = str(url or "").strip().split("?", 1)[0].rstrip("/")
+    m = _re.fullmatch(r"https://(?:x|twitter)\.com/([a-zA-Z0-9_]{1,30})/status/(\d{1,25})", clean)
+    if not m:
+        raise HTTPException(
+            status_code=400,
+            detail="Paste a valid X post URL like https://x.com/FinithicDeocr7/status/1234567890",
+        )
+    handle, tweet_id = m.group(1), m.group(2)
+    canonical = f"https://x.com/{handle}/status/{tweet_id}"
+    try:
+        async with _httpx.AsyncClient(timeout=8.0) as client:
+            r = await client.get(
+                "https://publish.x.com/oembed",
+                params={"url": canonical, "omit_script": "true"},
+            )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not reach X oEmbed: {str(exc)[:100]}") from exc
+    if r.status_code == 200:
+        data = r.json()
+        return {
+            "live": True,
+            "url": canonical,
+            "tweet_id": tweet_id,
+            "author_name": str(data.get("author_name") or handle),
+            "author_url": str(data.get("author_url") or f"https://x.com/{handle}"),
+        }
+    return {
+        "live": False,
+        "url": canonical,
+        "tweet_id": tweet_id,
+        "error": "Post not found (check the link or make sure the account/post is public).",
+    }
+
+
 @app.post("/api/agents/{agent_id}/prepare-pr")
 async def prepare_pr_endpoint(agent_id: str):
     try:

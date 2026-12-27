@@ -447,6 +447,25 @@ a:hover { text-decoration: underline; }
   flex-direction: column;
   gap: 6px;
 }
+.x-tweet-row.posted {
+  border-color: rgba(16, 185, 129, 0.55);
+  border-left: 3px solid var(--emerald);
+  background: rgba(16, 185, 129, 0.06);
+}
+.x-verify-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--bg-deep);
+  border: 1px solid var(--border);
+}
+.x-url-input {
+  flex: 1 1 260px;
+  min-width: 180px;
+}
 .x-tweet-top {
   display: flex;
   justify-content: space-between;

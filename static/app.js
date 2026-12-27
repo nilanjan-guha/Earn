@@ -12,9 +12,34 @@ const openPatches = new Set();
 const openSteps = new Set();
 const openXThreads = new Set();
 const xThreadCache = new Map();
+const xVerifyStatus = new Map();
 const confirmSubmitOpen = new Set();
 const submittingAgents = new Set();
 const submitErrors = new Map();
+
+function loadXMeta(agId) {
+  try {
+    const raw = localStorage.getItem(`earn_x_${agId}`);
+    const obj = raw ? JSON.parse(raw) : {};
+    return {
+      url: String(obj.url || ""),
+      posted: Array.isArray(obj.posted) ? obj.posted : [],
+    };
+  } catch {
+    return { url: "", posted: [] };
+  }
+}
+
+function saveXMeta(agId, meta) {
+  try {
+    localStorage.setItem(`earn_x_${agId}`, JSON.stringify(meta));
+  } catch {}
+}
+
+function extractTweetId(rawUrl) {
+  const m = String(rawUrl || "").trim().split("?", 1)[0].match(/^https:\/\/(?:x|twitter)\.com\/[a-zA-Z0-9_]{1,30}\/status\/(\d{1,25})\/?$/);
+  return m ? m[1] : "";
+}
 
 function splitIntoTweets(rawText) {
   const cleaned = String(rawText || "")
@@ -45,7 +70,7 @@ function splitIntoTweets(rawText) {
   return cleaned.split(/\n{2,}/).map((s) => s.trim()).filter(Boolean);
 }
 
-function renderXDrawerHtml(agId) {
+function renderXDrawerHtml(agId, bountyHref) {
   if (!openXThreads.has(agId)) return "";
   const tweets = xThreadCache.get(agId);
   if (!tweets) {
@@ -55,21 +80,37 @@ function renderXDrawerHtml(agId) {
     return `<div class="x-drawer"><div class="x-drawer-head"><span>No thread content found.</span><button type="button" class="btn xs" data-close-x="${esc(agId)}">Close</button></div></div>`;
   }
   const total = tweets.length;
+  const meta = loadXMeta(agId);
+  const postedSet = new Set(meta.posted);
+  const tweet1Id = extractTweetId(meta.url);
+  const verify = xVerifyStatus.get(agId);
+  const verifyPill = verify
+    ? verify.live
+      ? `<span class="pill green">LIVE &check; ${esc(verify.author_name || "")}</span>`
+      : `<span class="pill rose">NOT LIVE</span>`
+    : "";
+  const safeBounty = safeUrl(bountyHref);
+
   const rowsHtml = tweets
     .map((tw, idx) => {
       const len = tw.length;
       const lenCls = len <= 280 ? "green" : "amber";
-      const intentUrl = safeUrl(`https://x.com/intent/tweet?text=${encodeURIComponent(tw)}`);
+      const isPosted = postedSet.has(idx);
+      const replyParam = idx > 0 && tweet1Id ? `in_reply_to=${encodeURIComponent(tweet1Id)}&` : "";
+      const intentUrl = safeUrl(`https://x.com/intent/tweet?${replyParam}text=${encodeURIComponent(tw)}`);
+      const btnLabel = idx === 0 ? `Post 1/${total} in X ↗` : tweet1Id ? `Reply ${idx + 1}/${total} in X ↗` : `Post ${idx + 1}/${total} in X ↗`;
       return `
-        <div class="x-tweet-row">
+        <div class="x-tweet-row ${isPosted ? "posted" : ""}">
           <div class="x-tweet-top">
             <div class="badges">
               <span class="pill violet">${idx + 1}/${total}</span>
               <span class="pill ${lenCls}">${len}/280</span>
+              ${isPosted ? `<span class="pill green">POSTED &check;</span>` : ""}
             </div>
             <div class="action-group">
-              ${idx === 0 && intentUrl ? `<a class="btn xs emerald" href="${esc(intentUrl)}" target="_blank" rel="noopener noreferrer">Post 1/${total} in X ↗</a>` : ""}
+              ${intentUrl ? `<a class="btn xs ${idx === 0 ? "emerald" : "primary"}" href="${esc(intentUrl)}" target="_blank" rel="noopener noreferrer" data-mark-x-ag="${esc(agId)}" data-mark-x-idx="${idx}">${btnLabel}</a>` : ""}
               <button type="button" class="btn xs" data-copy-tweet-ag="${esc(agId)}" data-copy-tweet-idx="${idx}">Copy ${idx + 1}/${total}</button>
+              <button type="button" class="btn xs ${isPosted ? "active-toggle" : ""}" data-toggle-x-posted="${esc(agId)}" data-toggle-x-idx="${idx}">${isPosted ? "Undo" : "Mark Posted"}</button>
             </div>
           </div>
           <pre class="x-tweet-text">${esc(tw)}</pre>
@@ -80,13 +121,22 @@ function renderXDrawerHtml(agId) {
   return `
     <div class="x-drawer">
       <div class="x-drawer-head">
-        <span>Free X Thread Composer (${total} post${total === 1 ? "" : "s"} · No password / No API key)</span>
+        <span>Free X Thread Composer (${postedSet.size}/${total} posted · No password / No API key)</span>
         <div class="action-group">
+          ${verifyPill}
           <button type="button" class="btn xs" data-copy-post="${esc(agId)}">Copy All</button>
           <button type="button" class="btn xs" data-close-x="${esc(agId)}">Close</button>
         </div>
       </div>
-      <div class="x-drawer-tip">Click <strong>Post 1/${total} in X ↗</strong> (opens your logged-in X with Tweet 1 pre-filled) → click <strong>+</strong> in X to add Tweet 2..${total} using <strong>Copy</strong> → post → copy the live URL → click <strong>Open Bounty ↗</strong> to submit!</div>
+      <div class="x-drawer-tip"><strong>What to submit on Superteam Earn:</strong> ONLY paste <strong>Tweet 1's link</strong> (NOT all ${total} links — replies stay connected under Tweet 1). After posting Tweet 1, paste its link below to turn buttons 2..${total} into direct <strong>Reply</strong> buttons and verify it is live!</div>
+      <div class="x-verify-bar">
+        <label for="x-url-${esc(agId)}" class="sr-only">Paste Tweet 1 live URL</label>
+        <input id="x-url-${esc(agId)}" type="url" class="search-input x-url-input" data-x-url-input="${esc(agId)}" value="${esc(meta.url)}" placeholder="Paste Tweet 1 URL (https://x.com/FinithicDeocr7/status/...)" />
+        <button type="button" class="btn xs primary" data-verify-x="${esc(agId)}">Check if Live</button>
+        <button type="button" class="btn xs emerald" data-copy-x-link="${esc(agId)}">Copy Thread Link</button>
+        ${safeBounty ? `<a class="btn xs" href="${esc(safeBounty)}" target="_blank" rel="noopener noreferrer">Open Bounty ↗</a>` : ""}
+      </div>
+      ${verify && !verify.live ? `<div class="warn-line">${esc(verify.error || "Post not found on X.")}</div>` : ""}
       ${rowsHtml}
     </div>
   `;
@@ -579,7 +629,7 @@ function render() {
               : errText
               ? `<div class="warn-line">${esc(errText)}</div>`
               : "";
-            patchBoxHtml = `${renderXDrawerHtml(ag.id)}<pre id="patch-box-${esc(ag.id)}" class="inline-patch ${isOpen ? "" : "hidden"}">Loading...</pre>`;
+            patchBoxHtml = `${renderXDrawerHtml(ag.id, href)}<pre id="patch-box-${esc(ag.id)}" class="inline-patch ${isOpen ? "" : "hidden"}">Loading...</pre>`;
           } else if (b.status === "working") {
             actionsHtml = `
               <div class="card-actions">
@@ -834,6 +884,80 @@ function render() {
     });
   });
 
+  feed.querySelectorAll("[data-mark-x-ag]").forEach((link) => {
+    link.addEventListener("click", () => {
+      const agId = link.dataset.markXAg || "";
+      const idx = Number(link.dataset.markXIdx || 0);
+      const meta = loadXMeta(agId);
+      if (!meta.posted.includes(idx)) {
+        meta.posted.push(idx);
+        saveXMeta(agId, meta);
+        setTimeout(() => render(), 300);
+      }
+    });
+  });
+
+  feed.querySelectorAll("[data-toggle-x-posted]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const agId = btn.dataset.toggleXPosted || "";
+      const idx = Number(btn.dataset.toggleXIdx || 0);
+      const meta = loadXMeta(agId);
+      const pos = meta.posted.indexOf(idx);
+      if (pos >= 0) meta.posted.splice(pos, 1);
+      else meta.posted.push(idx);
+      saveXMeta(agId, meta);
+      render();
+    });
+  });
+
+  feed.querySelectorAll("[data-x-url-input]").forEach((inp) => {
+    inp.addEventListener("input", () => {
+      const agId = inp.dataset.xUrlInput || "";
+      const meta = loadXMeta(agId);
+      meta.url = String(inp.value || "").trim();
+      saveXMeta(agId, meta);
+      xVerifyStatus.delete(agId);
+    });
+    inp.addEventListener("blur", () => {
+      if (extractTweetId(inp.value)) render();
+    });
+  });
+
+  feed.querySelectorAll("[data-verify-x]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const agId = btn.dataset.verifyX || "";
+      const meta = loadXMeta(agId);
+      if (!meta.url) return toast("Paste your Tweet 1 URL first");
+      btn.disabled = true;
+      btn.textContent = "Checking...";
+      try {
+        const res = await api(`/api/x/verify?url=${encodeURIComponent(meta.url)}`);
+        xVerifyStatus.set(agId, res);
+        if (res.live) {
+          meta.url = res.url;
+          saveXMeta(agId, meta);
+          toast(`LIVE! Verified on X (@${res.author_name}) — click Copy Thread Link!`, 5000);
+        } else {
+          toast(`Not live: ${res.error || "Check link"}`, 5000);
+        }
+        render();
+      } catch (err) {
+        toast(`Verify error: ${err.message}`, 5000);
+        btn.disabled = false;
+        btn.textContent = "Check if Live";
+      }
+    });
+  });
+
+  feed.querySelectorAll("[data-copy-x-link]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const agId = btn.dataset.copyXLink || "";
+      const meta = loadXMeta(agId);
+      if (!meta.url) return toast("Paste your Tweet 1 URL first");
+      copyText(meta.url.split("?", 1)[0], "Tweet 1 thread link (paste into Superteam Earn)");
+    });
+  });
+
   feed.querySelectorAll("[data-copy-post]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       try {
@@ -979,6 +1103,8 @@ async function refresh() {
   try {
     state = await api("/api/state");
     errEl?.classList.add("hidden");
+    const activeEl = document.activeElement;
+    if (activeEl && activeEl.dataset && activeEl.dataset.xUrlInput) return;
     render();
   } catch (err) {
     if (errEl) {
