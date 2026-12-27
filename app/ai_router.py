@@ -302,32 +302,54 @@ def _extract_gemini_text(interaction: Any) -> str:
     return "\n".join(parts).strip()
 
 
-def _call_gemini_sync(prompt: str, system_instruction: str, model: str, api_key: str) -> str:
-    from google import genai
-
-    client = genai.Client(api_key=api_key, http_options={"timeout": 55_000})
-    kwargs: dict[str, Any] = {
-        "model": model,
-        "input": prompt,
-    }
-    if system_instruction:
-        kwargs["system_instruction"] = system_instruction
-    interaction = client.interactions.create(**kwargs)
-    return _extract_gemini_text(interaction)
+def _extract_gemini_json_text(data: dict[str, Any]) -> str:
+    if data.get("output_text"):
+        return str(data["output_text"]).strip()
+    parts: list[str] = []
+    for step in data.get("steps") or []:
+        if isinstance(step, dict) and step.get("type") == "model_output":
+            for item in step.get("content") or []:
+                if isinstance(item, dict) and item.get("type") == "text" and item.get("text"):
+                    parts.append(str(item["text"]))
+    if parts:
+        return "\n".join(parts).strip()
+    for out in data.get("outputs") or []:
+        if isinstance(out, dict) and out.get("text"):
+            parts.append(str(out["text"]))
+    return "\n".join(parts).strip()
 
 
 async def _call_gemini_with_backup(prompt: str, system_instruction: str, model: str) -> str:
+    """Pure non-blocking async REST call to Gemini Interactions API (prevents hung sync threads)."""
     cfg = get_runtime_config()
     keys = [k for k in [cfg["gemini_api_key"], cfg["gemini_api_key_backup"]] if k]
     if not keys:
         raise RuntimeError("No GEMINI_API_KEY configured in .env")
-    last_err: Exception | None = None
-    for key in keys:
-        try:
-            return await asyncio.to_thread(_call_gemini_sync, prompt, system_instruction, model, key)
-        except Exception as exc:
-            last_err = exc
-    raise RuntimeError(f"Gemini failed across {len(keys)} key(s): {last_err}")
+    payload: dict[str, Any] = {"model": model, "input": prompt}
+    if system_instruction:
+        payload["system_instruction"] = system_instruction
+    last_err = ""
+    timeout = httpx.Timeout(connect=6.0, read=50.0, write=10.0, pool=6.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        for key in keys:
+            try:
+                resp = await client.post(
+                    "https://generativelanguage.googleapis.com/v1beta/interactions",
+                    headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                    json=payload,
+                )
+                if resp.status_code >= 400:
+                    last_err = f"Gemini HTTP {resp.status_code}: {resp.text[:200]}"
+                    if resp.status_code in {400, 404}:
+                        break
+                    continue
+                txt = _extract_gemini_json_text(resp.json())
+                if txt:
+                    return txt
+                last_err = "Gemini returned empty text"
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}: {str(exc)[:140]}"
+    raise RuntimeError(f"Gemini ({model}) failed across {len(keys)} key(s): {last_err}")
 
 
 async def _call_openrouter(
@@ -479,67 +501,78 @@ def _build_route_plan(
         return [
             ("abliteration", model_override or default_for("abliteration")),
             ("gemini", default_for("gemini")),
+            ("gemini", "gemini-3.5-flash-lite"),
             ("abliteration", "abliterated-model-large-flash-v2"),
             ("gemini", "gemini-4-neon"),
-            ("cloudflare", "@cf/qwen/qwen2.5-coder-32b-instruct"),
             ("openrouter", default_for("openrouter")),
+            ("cloudflare", "@cf/qwen/qwen2.5-coder-32b-instruct"),
         ]
     if mode == "fast_triage":
         return [
             ("gemini", "gemini-3.5-flash-lite"),
+            ("openrouter", "openrouter/free"),
             ("abliteration", "abliterated-model-large-flash-v2"),
-            ("gemini", default_for("gemini")),
             ("cloudflare", model_override or default_for("cloudflare")),
         ]
     if mode == "coding":
         return [
             ("gemini", model_override or "gemini-4-neon"),
+            ("gemini", "gemini-3.5-flash-lite"),
             ("abliteration", default_for("abliteration")),
             ("gemini", "gemini-helium"),
-            ("cloudflare", "@cf/qwen/qwen2.5-coder-32b-instruct"),
             ("openrouter", default_for("openrouter")),
+            ("cloudflare", "@cf/qwen/qwen2.5-coder-32b-instruct"),
         ]
     if mode == "local":
         return [
             ("freellmapi", model_override or default_for("freellmapi")),
-            ("cloudflare", default_for("cloudflare")),
-            ("gemini", default_for("gemini")),
-            ("abliteration", "abliterated-model-large-flash-v2"),
+            ("gemini", "gemini-3.5-flash-lite"),
+            ("openrouter", "openrouter/free"),
         ]
     # standard (proposals, evaluations, everyday tasks)
     return [
         ("gemini", model_override or default_for("gemini")),
+        ("gemini", "gemini-3.5-flash-lite"),
         ("abliteration", "abliterated-model-large-flash-v2"),
-        ("cloudflare", "@cf/qwen/qwen2.5-coder-32b-instruct"),
         ("openrouter", default_for("openrouter")),
+        ("cloudflare", "@cf/qwen/qwen2.5-coder-32b-instruct"),
     ]
 
 
 PROVIDER_TIMEOUT_SEC = {
-    "abliteration": 75.0,
-    "gemini": 65.0,
-    "openrouter": 35.0,
+    "abliteration": 65.0,
+    "gemini": 55.0,
+    "openrouter": 45.0,
     "cloudflare": 35.0,
     "freellmapi": 15.0,
 }
 
-_provider_fails: dict[str, int] = {}
-_provider_cooldown_until: dict[str, float] = {}
+_model_fails: dict[tuple[str, str], int] = {}
+_model_cooldown_until: dict[tuple[str, str], float] = {}
 
 
-def _provider_in_cooldown(prov: str) -> bool:
-    return time.time() < _provider_cooldown_until.get(prov, 0.0)
+def _model_in_cooldown(prov: str, mod: str) -> bool:
+    return time.time() < _model_cooldown_until.get((prov, mod), 0.0)
 
 
-def _record_provider_health(prov: str, ok: bool) -> None:
+def _record_model_health(prov: str, mod: str, ok: bool, err_msg: str = "") -> None:
+    key = (prov, mod)
     if ok:
-        _provider_fails[prov] = 0
-        _provider_cooldown_until.pop(prov, None)
-    else:
-        cnt = _provider_fails.get(prov, 0) + 1
-        _provider_fails[prov] = cnt
-        if cnt >= 2:
-            _provider_cooldown_until[prov] = time.time() + 300.0
+        _model_fails[key] = 0
+        _model_cooldown_until.pop(key, None)
+        return
+    low = (err_msg or "").lower()
+    if "402" in low or "insufficient_credits" in low:
+        # Out of billing credits -> cool down entire provider for 30m so we don't waste cycles
+        _model_cooldown_until[key] = time.time() + 1800.0
+        return
+    if "429" in low or "rate limit" in low or "daily free allocation" in low or "limit: 0" in low:
+        _model_cooldown_until[key] = time.time() + 900.0
+        return
+    cnt = _model_fails.get(key, 0) + 1
+    _model_fails[key] = cnt
+    if cnt >= 2:
+        _model_cooldown_until[key] = time.time() + 300.0
 
 _telemetry_cache: dict[tuple[str, str], tuple[int, float]] = {}
 _telemetry_cache_ts: float = 0.0
@@ -618,7 +651,7 @@ async def generate_ai_response(
     plan = _build_route_plan(task_mode, provider_override, model_override, cfg)
     if (provider_override or "auto").lower().strip() == "auto":
         plan = _apply_adaptive_telemetry_order(plan)
-        active_plan = [p for p in plan if not _provider_in_cooldown(p[0])]
+        active_plan = [p for p in plan if not _model_in_cooldown(p[0], p[1])]
         if active_plan:
             plan = active_plan
 
@@ -664,7 +697,7 @@ async def generate_ai_response(
             else:
                 raise RuntimeError(f"Unknown provider {prov}")
 
-            _record_provider_health(prov, True)
+            _record_model_health(prov, mod, True)
             fallback_note = ""
             if idx > 0 and errors:
                 fallback_note = f"Auto-failover from {plan[0][0]} ({errors[0][:70]}) → {prov}/{mod}"
@@ -678,12 +711,13 @@ async def generate_ai_response(
                 "latency_ms": int((time.perf_counter() - started) * 1000),
             }
         except TimeoutError:
-            _record_provider_health(prov, False)
+            _record_model_health(prov, mod, False, "timeout")
             errors.append(f"{prov}/{mod}: timed out after {int(cap_sec)}s")
         except Exception as exc:
-            if "not configured" not in str(exc):
-                _record_provider_health(prov, False)
-            errors.append(f"{prov}: {exc}")
+            msg = str(exc)
+            if "not configured" not in msg:
+                _record_model_health(prov, mod, False, msg)
+            errors.append(f"{prov}/{mod}: {msg}")
 
     raise RuntimeError("All configured AI providers failed: " + " | ".join(errors))
 

@@ -1078,8 +1078,8 @@ async def spawn_specialist_agent_for_bounty(
         )
         escalation_plan: list[tuple[str, str, str]] = [
             (task_mode, first_prov, first_mod),
-            ("coding", "gemini", "gemini-4-neon"),
-            ("unrestricted", "abliteration", "abliterated-model-large-v2"),
+            ("coding", "gemini", "gemini-3.5-flash-lite"),
+            ("coding", "auto", ""),
         ]
 
         sol_rel_files: list[str] = []
