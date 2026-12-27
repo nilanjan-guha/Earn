@@ -257,17 +257,19 @@ async def _trigger_bounty_scan(sources: list[str] | None = None) -> dict[str, An
         res = await run_bounty_scan(sources=sources)
         _backfill_bounty_currencies()
         cleanup_agent_workspaces()
-        await verify_batch_legitimacy(max_checks=10)
+        await verify_batch_legitimacy(max_checks=6)
+        orch.last_scan_at = utc_now()
+        orch.last_result = res
+
+        # Start solving immediately in parallel instead of waiting behind trackers/RPCs!
+        if orch.auto_spawn_enabled and orch.auto_spawned_count < orch.auto_spawn_session_cap:
+            remaining = orch.auto_spawn_session_cap - orch.auto_spawned_count
+            asyncio.create_task(_run_autopilot_solve_batch(max_count=min(remaining, 2)))
+
         await sync_hexbrain_knowledge(limit=2)
         await reaudit_critic_offline_agents(max_count=2)
         await sync_upstream_bounty_statuses(max_checks=10)
         await fetch_wallet_tracker(force=False)
-        orch.last_scan_at = utc_now()
-        orch.last_result = res
-
-        if orch.auto_spawn_enabled and orch.auto_spawned_count < orch.auto_spawn_session_cap:
-            remaining = orch.auto_spawn_session_cap - orch.auto_spawned_count
-            asyncio.create_task(_run_autopilot_solve_batch(max_count=min(remaining, 2)))
         return res
     finally:
         orch.scanning = False
