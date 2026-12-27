@@ -150,7 +150,11 @@ def _classify_bounty_data(
 
     # Catch regular GitHub feature/question issues that happen to mention "$20" + "USDC" with NO actual bounty!
     if bounty.get("source") == "github_bounty":
-        tags_blob = " ".join(str(t) for t in (bounty.get("tags") or [])).lower()
+        real_tags = [
+            str(t) for t in (bounty.get("tags") or [])
+            if str(t).lower() not in {"code-bounty", "crypto-bounty", "github", "obscura", "opire"}
+        ]
+        tags_blob = " ".join(real_tags).lower()
         check_blob = f"{title} {tags_blob} {(issue_body or bounty.get('description') or '')[:1400]}".lower()
         real_bounty_words = (
             "bounty", "reward", "prize", "escrow", "algora.io", "opire.dev", "polar.sh",
