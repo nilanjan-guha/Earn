@@ -328,22 +328,38 @@ async def sync_upstream_bounty_statuses(max_checks: int = 12) -> dict[str, Any]:
         except Exception:
             pass
         if my_login:
-            watch_list = [
-                b
-                for b in list_jobs(status="all", source="github_bounty", limit=500)
-                if b.get("status") in {"discovered", "working", "ready_for_review"}
-                and GH_ISSUE_RE.match(b.get("url") or "")
-                and (
-                    "comment & wait" in str(b.get("legit_reason") or "").lower()
-                    or "waiting for activation" in str(b.get("competition_note") or "").lower()
-                    or "activated for you" in str(b.get("competition_note") or "").lower()
-                    or "crust" in str(b.get("company") or "").lower()
-                )
-            ][:16]
             approve_words = ("activated", "go ahead", "approved", "assigned", "you can start", "proceed", "slot confirmed", "green light")
             deny_words = ("not activated", "already taken", "slot is full", "cannot activate", "wait for", "declined")
+            # 1 single GitHub search finds EVERY open issue you commented on across ALL repos!
+            commented_urls: set[str] = set()
             async with httpx.AsyncClient(timeout=10.0, headers=headers) as wc:
-                for b in watch_list:
+                try:
+                    sr = await wc.get(
+                        f"https://api.github.com/search/issues?q=is:issue+is:open+commenter:{my_login}&sort=updated&order=desc&per_page=15"
+                    )
+                    if sr.status_code == 200:
+                        for it in sr.json().get("items") or []:
+                            if it.get("html_url"):
+                                commented_urls.add(str(it["html_url"]).rstrip("/"))
+                except Exception:
+                    pass
+
+                # Match commented URLs against our SQLite jobs directly (no limit clipping!)
+                from app.db import get_conn as _get_conn
+
+                watch_rows: list[dict[str, Any]] = []
+                if commented_urls:
+                    placeholders = ",".join("?" for _ in commented_urls)
+                    with _get_conn() as _conn:
+                        watch_rows = [
+                            dict(r)
+                            for r in _conn.execute(
+                                f"SELECT id, url, title, win_score, competition_note, status FROM jobs WHERE status != 'closed_upstream' AND RTRIM(url, '/') IN ({placeholders})",
+                                list(commented_urls),
+                            ).fetchall()
+                        ]
+
+                for b in watch_rows[:12]:
                     m = GH_ISSUE_RE.match(b.get("url") or "")
                     if not m:
                         continue
@@ -380,6 +396,7 @@ async def sync_upstream_bounty_statuses(max_checks: int = 12) -> dict[str, Any]:
                             activated_count += 1
                             prev_note = str(b.get("competition_note") or "")
                             update_job(b["id"], {
+                                "status": "discovered" if b.get("status") == "failed" else b.get("status"),
                                 "competition_note": f"ACTIVATED FOR YOU (@{my_login}) — click Solve now!",
                                 "win_score": max(90, int(b.get("win_score") or 56)),
                             })

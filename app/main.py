@@ -171,6 +171,10 @@ async def _run_autopilot_solve_batch(max_count: int = 2) -> int:
                 return False
             if b.get("legit_status") in {"FAKE_OR_MIRROR", "CROWDED"}:
                 return False
+            comp_low = str(b.get("competition_note") or "").lower()
+            reason_low = str(b.get("legit_reason") or "").lower()
+            if ("comment & wait" in reason_low or "waiting for activation" in comp_low) and "activated for you" not in comp_low:
+                return False
             if int(b.get("retry_count") or 0) >= 2:
                 return False
             existing = get_agents_for_bounty(b["id"])
