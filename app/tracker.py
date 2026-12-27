@@ -247,10 +247,9 @@ async def sync_upstream_bounty_statuses(max_checks: int = 12) -> dict[str, Any]:
     - Detects issues newly assigned to another developer (likely claimed!).
     - Refreshes live comment count & winnability score.
     """
-    headers = {"User-Agent": "EarnAutoTracker/4.0", "Accept": "application/vnd.github+json"}
-    gh_tok = os.getenv("GITHUB_TOKEN", "").strip()
-    if gh_tok:
-        headers["Authorization"] = f"Bearer {gh_tok}"
+    from app.config import get_github_auth_header
+
+    headers = {"User-Agent": "EarnAutoTracker/4.0", "Accept": "application/vnd.github+json", **get_github_auth_header()}
 
     bounties = [
         b

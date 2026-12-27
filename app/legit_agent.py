@@ -120,6 +120,7 @@ def _classify_bounty_data(
     assignees: list[str] | None = None,
     open_prs: int = 0,
     has_pr_button: bool = True,
+    last_merged_days: int | None = None,
 ) -> dict[str, Any]:
     cfg = get_runtime_config()
     title = str(bounty.get("title") or "")
@@ -204,6 +205,9 @@ def _classify_bounty_data(
     if bounty.get("chain_match") == "usd_only":
         reason_bits = ["USD only (no USD payout rail configured)"]
         status = "UNFUNDED_OR_CLAIM_FIRST"
+    elif last_merged_days is not None and last_merged_days > 60:
+        status = "UNFUNDED_OR_CLAIM_FIRST"
+        reason_bits = [f"Repo inactive (last merged PR {last_merged_days}d ago — verify maintainer before working)"]
     elif is_not_escrowed:
         status = "UNFUNDED_OR_CLAIM_FIRST"
         reason_bits = ["Open", f"{open_prs} PRs", f"{comments} comments", "NOT escrowed yet"]
@@ -244,19 +248,21 @@ async def verify_bounty_legitimacy(bounty_id_or_dict: str | dict[str, Any]) -> d
     comments = 0
     assignees: list[str] = []
     open_prs = 0
+    last_merged_days: int | None = None
 
     if gm:
+        from datetime import datetime, timezone
+        from app.config import get_github_auth_header
+
         owner, repo, num = gm.group(1), gm.group(2), gm.group(3)
-        headers = {"User-Agent": "EarnLegitAgent/1.0", "Accept": "application/vnd.github+json"}
-        gh_tok = os.getenv("GITHUB_TOKEN", "").strip()
-        if gh_tok:
-            headers["Authorization"] = f"Bearer {gh_tok}"
+        headers = {"User-Agent": "EarnLegitAgent/1.0", "Accept": "application/vnd.github+json", **get_github_auth_header()}
         timeout = httpx.Timeout(connect=6.0, read=10.0, write=6.0, pool=6.0)
         try:
             async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
-                ir, pr_r = await asyncio.gather(
+                ir, pr_r, mr = await asyncio.gather(
                     client.get(f"https://api.github.com/repos/{owner}/{repo}/issues/{num}"),
                     client.get(f"https://api.github.com/search/issues?q=is:pr+repo:{owner}/{repo}+{num}&per_page=1"),
+                    client.get(f"https://api.github.com/search/issues?q=is:pr+is:merged+repo:{owner}/{repo}&sort=updated&order=desc&per_page=1"),
                     return_exceptions=True,
                 )
                 if not isinstance(ir, BaseException) and ir.status_code == 200:
@@ -265,11 +271,16 @@ async def verify_bounty_legitimacy(bounty_id_or_dict: str | dict[str, Any]) -> d
                     state = str(idata.get("state") or "open")
                     comments = int(idata.get("comments") or 0)
                     assignees = [a.get("login", "") for a in (idata.get("assignees") or []) if a.get("login")]
-                elif not isinstance(ir, BaseException) and ir.status_code in {403, 429}:
-                    # Rate-limited -> fall back to cached DB description cleanly
-                    pass
                 if not isinstance(pr_r, BaseException) and pr_r.status_code == 200:
                     open_prs = int(pr_r.json().get("total_count") or 0)
+                if not isinstance(mr, BaseException) and mr.status_code == 200:
+                    items = mr.json().get("items") or []
+                    if items and items[0].get("closed_at"):
+                        try:
+                            dt = datetime.fromisoformat(str(items[0]["closed_at"]).replace("Z", "+00:00"))
+                            last_merged_days = max(0, (datetime.now(timezone.utc) - dt).days)
+                        except Exception:
+                            pass
         except Exception:
             pass
 
@@ -311,7 +322,10 @@ async def verify_bounty_legitimacy(bounty_id_or_dict: str | dict[str, Any]) -> d
         and int(a.get("review_score") or 0) >= 70
         for a in ags
     )
-    verdict = _classify_bounty_data(bounty, issue_body, state, comments, assignees, open_prs, has_pr_button=has_pr_button)
+    verdict = _classify_bounty_data(
+        bounty, issue_body, state, comments, assignees, open_prs,
+        has_pr_button=has_pr_button, last_merged_days=last_merged_days,
+    )
     updates: dict[str, Any] = {
         "legit_status": verdict["legit_status"],
         "legit_reason": verdict["legit_reason"],

@@ -81,6 +81,41 @@ def mask_secret(value: str) -> str:
     return f"{value[:6]}...{value[-4:]}"
 
 
+_gh_tok_cache: tuple[float, str] = (0.0, "")
+
+
+def get_github_auth_header() -> dict[str, str]:
+    """Return Bearer header from GITHUB_TOKEN env or local authenticated `gh` CLI (in-memory only, never logged)."""
+    import subprocess
+    import time
+
+    global _gh_tok_cache
+    env_tok = (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN") or "").strip()
+    if env_tok:
+        return {"Authorization": f"Bearer {env_tok}"}
+    now = time.time()
+    if _gh_tok_cache[1] and (now - _gh_tok_cache[0]) < 1800:
+        return {"Authorization": f"Bearer {_gh_tok_cache[1]}"}
+    if (now - _gh_tok_cache[0]) < 120:
+        return {}
+    try:
+        r = subprocess.run(
+            ["gh", "auth", "token"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=4,
+        )
+        tok = (r.stdout or "").strip() if r.returncode == 0 else ""
+        _gh_tok_cache = (now, tok)
+        if tok:
+            return {"Authorization": f"Bearer {tok}"}
+    except Exception:
+        _gh_tok_cache = (now, "")
+    return {}
+
+
 def validate_upi_id(upi_id: str) -> tuple[bool, str]:
     upi_id = (upi_id or "").strip()
     if not upi_id:

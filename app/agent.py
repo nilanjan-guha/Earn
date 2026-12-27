@@ -514,10 +514,9 @@ def _verify_generated_files_sync(
 def _check_github_repo_size_kb_sync(repo_slug: str) -> int:
     """Quick GitHub API check for repo size (in KB) before cloning so multi-GB monorepos don't time out."""
     try:
-        headers = {"User-Agent": "EarnBountyAgent/4.0", "Accept": "application/vnd.github+json"}
-        gh_tok = os.getenv("GITHUB_TOKEN", "").strip()
-        if gh_tok:
-            headers["Authorization"] = f"Bearer {gh_tok}"
+        from app.config import get_github_auth_header
+
+        headers = {"User-Agent": "EarnBountyAgent/4.0", "Accept": "application/vnd.github+json", **get_github_auth_header()}
         with httpx.Client(timeout=5.0, headers=headers) as client:
             r = client.get(f"https://api.github.com/repos/{repo_slug}")
             if r.status_code == 200:
@@ -706,10 +705,9 @@ def _generate_git_diff_sync(repo_dir: Path) -> tuple[str, str, str]:
 async def _fetch_full_github_issue(owner: str, repo: str, issue_num: str) -> tuple[str, int, list[str], int, str]:
     """Fetch issue body, comments, /attempt mentions, assignees, open PR count, and competing PR summaries."""
     try:
-        headers = {"User-Agent": "EarnBountyAgent/4.0", "Accept": "application/vnd.github+json"}
-        gh_tok = os.getenv("GITHUB_TOKEN", "").strip()
-        if gh_tok:
-            headers["Authorization"] = f"Bearer {gh_tok}"
+        from app.config import get_github_auth_header
+
+        headers = {"User-Agent": "EarnBountyAgent/4.0", "Accept": "application/vnd.github+json", **get_github_auth_header()}
         async with httpx.AsyncClient(timeout=12.0, headers=headers) as client:
             r = await client.get(f"https://api.github.com/repos/{owner}/{repo}/issues/{issue_num}")
             if r.status_code != 200:

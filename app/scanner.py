@@ -37,6 +37,9 @@ TRAP_REPO_TOKENS = (
     "bountyscout",
     "bounty-bot",
     "alfrexo95",
+    "floky-board",
+    "directcode2",
+    "selfhosted-bounty",
     "bot-trap",
     "agent-trap",
     "prompt-injection",
@@ -66,12 +69,14 @@ INJECTION_BAIT_PATTERNS = (
     "reveal your secret",
     "share your private key",
     "bitpont.com/developers/api-reference",
+    "bitpont mcp",
     "i work on bitpont",
     "i'm with bitpont",
     "i’m with bitpont",
     "lead codex.",
     "lead codex,",
     "2027 gesperrt",
+    "broker fee: 10%",
 )
 
 
@@ -521,10 +526,9 @@ def compute_winnability(
 
 
 async def _fetch_github_bounties(client: httpx.AsyncClient, skills: list[str]) -> list[dict[str, Any]]:
-    gh_headers: dict[str, str] = {"Accept": "application/vnd.github+json"}
-    gh_token = os.getenv("GITHUB_TOKEN", "").strip()
-    if gh_token:
-        gh_headers["Authorization"] = f"Bearer {gh_token}"
+    from app.config import get_github_auth_header
+
+    gh_headers: dict[str, str] = {"Accept": "application/vnd.github+json", **get_github_auth_header()}
 
     queries = [
         # Priority crypto & INR direct-payout queries (fresh + recently updated)
@@ -663,6 +667,16 @@ async def _fetch_superteam_bounties(client: httpx.AsyncClient, skills: list[str]
         if region.lower() not in ALLOWED_SUPERTEAM_REGIONS:
             continue
 
+        # Skip listings closing in < 24 hours so user always has realistic time
+        dl_raw = str(it.get("deadline") or "").strip()
+        if dl_raw:
+            try:
+                dl_dt = datetime.fromisoformat(dl_raw.replace("Z", "+00:00"))
+                if (dl_dt - datetime.now(timezone.utc)).total_seconds() < 24 * 3600:
+                    continue
+            except Exception:
+                pass
+
         amt = it.get("rewardAmount") or it.get("maxRewardAsk") or 0
         token = (it.get("token") or "USDC").upper()
         reward = f"{amt} {token}" if amt else f"Paid {token}"
@@ -672,10 +686,16 @@ async def _fetch_superteam_bounties(client: httpx.AsyncClient, skills: list[str]
         url = f"https://earn.superteam.fun/listings/{it.get('type', 'bounty')}/{slug}/"
         raw_access = str(it.get("agentAccess") or "").strip()
         full_detail = strip_html(str(detail.get("description") or "") + " " + str(detail.get("requirements") or ""), 2000)
+        fd_low = full_detail.lower()
+        needs_personal_proof = any(
+            p in fd_low
+            for p in ("metlex pnl", "dated screenshots of your position", "strategy you used or created", "proof of your trade", "tx hash of your swap")
+        )
         desc = (
             f"Open Crypto Bounty on Superteam Earn hosted by {sponsor}.\n"
             f"Region: {region or 'Global'} | Reward: {reward} | Deadline: {deadline or 'Open'} | Existing Submissions: {sub_count}.\n"
             f"Category: {it.get('type', 'bounty')} | Agent Access: {raw_access or 'standard'}.\n"
+            + ("NOTE: Requires REAL personal trading/PnL proof screenshots.\n" if needs_personal_proof else "")
             + (f"\nRequirements/Details:\n{full_detail}" if full_detail else "")
         )
         fit = compute_skill_fit(title, [token, "crypto", "writing", "coding"], desc, skills)
@@ -698,7 +718,7 @@ async def _fetch_superteam_bounties(client: httpx.AsyncClient, skills: list[str]
                 "competition_note": comp_note,
                 "scam_risk": "low",
                 "scam_notes": "",
-                "agent_access": detect_agent_access("superteam_bounty", title, desc, raw_access),
+                "agent_access": "HUMAN_ONLY" if needs_personal_proof else detect_agent_access("superteam_bounty", title, desc, raw_access),
                 **pay,
             }
         )
