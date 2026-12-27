@@ -386,16 +386,21 @@ function render() {
   if (!state) return;
   const { config, scanner, counts, bounties, agents, ledger, logs, wallet_tracker, payment_alerts, best_model, model_leaderboard, strategy_memory, knowledge_base, knowledge_total_core, obscura_installed } = state;
 
-  // Payment arrival banner
+  // Payment / Activation arrival banner
   const alertBanner = document.getElementById("payment-alert-banner");
   const alertText = document.getElementById("payment-alert-text");
   if (alertBanner && alertText) {
     const alerts = Array.isArray(payment_alerts) ? payment_alerts : [];
-    if (alerts.length > 0) {
-      alertText.innerHTML = alerts
-        .slice(0, 3)
-        .map((a) => `PAYMENT +${esc(a.delta)} ${esc(a.symbol)} (${esc(a.network)})`)
-        .join(" · ");
+    const activatedList = (bounties || []).filter((b) => String(b.competition_note || "").startsWith("ACTIVATED FOR YOU"));
+    const bannerParts = [];
+    for (const a of alerts.slice(0, 3)) {
+      bannerParts.push(`PAYMENT +${esc(a.delta)} ${esc(a.symbol)} (${esc(a.network)})`);
+    }
+    for (const act of activatedList.slice(0, 2)) {
+      bannerParts.push(`ACTIVATED FOR YOU: ${esc(String(act.title || "").slice(0, 50))} — click Solve!`);
+    }
+    if (bannerParts.length > 0) {
+      alertText.innerHTML = bannerParts.join(" · ");
       alertBanner.classList.remove("hidden");
     } else {
       alertBanner.classList.add("hidden");
@@ -540,6 +545,8 @@ function render() {
           const score = Number(ag?.review_score || 0);
           const isClaimed = String(b.competition_note || "").startsWith("ASSIGNED to @");
           const isMerged = String(b.competition_note || "").startsWith("PR MERGED");
+          const isActivatedForYou = String(b.competition_note || "").startsWith("ACTIVATED FOR YOU");
+          const isWaitingActivation = String(b.competition_note || "").startsWith("Waiting for activation");
           const acc = String(b.agent_access || "CHECK_RULES").toUpperCase();
           const restricted = acc === "NO_AI_POLICY" || acc === "HUMAN_ONLY";
           const cardCls =
@@ -668,6 +675,8 @@ function render() {
                   <span class="pill green">${esc(b.budget_text || "Paid")}</span>
                   <span class="pill ${winCls}">Win ${winScore}%</span>
                   ${isClaimed ? `<span class="pill rose">CLAIMED</span>` : ""}
+                  ${isActivatedForYou ? `<span class="pill green">ACTIVATED — SOLVE!</span>` : ""}
+                  ${isWaitingActivation ? `<span class="pill amber">WAITING REPLY</span>` : ""}
                   ${isMerged ? `<span class="pill green">PR MERGED</span>` : ""}
                   ${restricted ? `<span class="pill amber">${esc(acc.replace("_", " "))}</span>` : ""}
                   ${ag?.status === "completed" && Array.isArray(ag.files_created) && ag.files_created.includes("solution.patch") && ag.syntax_ok && score >= 70 && !restricted ? `<span class="pill green">SAFE</span>` : ""}

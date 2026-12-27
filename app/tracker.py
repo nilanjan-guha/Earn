@@ -314,6 +314,89 @@ async def sync_upstream_bounty_statuses(max_checks: int = 12) -> dict[str, Any]:
     # Track live status of every submitted GitHub PR (OPEN / MERGED / CLOSED)
     prs_tracked = 0
     prs_merged = 0
+    activated_count = 0
+    waiting_count = 0
+
+    # Auto-watch issues where you commented asking for maintainer activation (e.g., Solizardking/Crust #814)
+    if "Authorization" in headers:
+        my_login = ""
+        try:
+            async with httpx.AsyncClient(timeout=8.0, headers=headers) as me_client:
+                mr = await me_client.get("https://api.github.com/user")
+                if mr.status_code == 200:
+                    my_login = str(mr.json().get("login") or "").strip().lower()
+        except Exception:
+            pass
+        if my_login:
+            watch_list = [
+                b
+                for b in list_jobs(status="all", source="github_bounty", limit=120)
+                if b.get("status") in {"discovered", "working", "ready_for_review"}
+                and GH_ISSUE_RE.match(b.get("url") or "")
+                and (
+                    "comment & wait" in str(b.get("legit_reason") or "").lower()
+                    or "waiting for activation" in str(b.get("competition_note") or "").lower()
+                    or "activated for you" in str(b.get("competition_note") or "").lower()
+                    or "crust" in str(b.get("company") or "").lower()
+                )
+            ][:8]
+            approve_words = ("activated", "go ahead", "approved", "assigned", "you can start", "proceed", "slot confirmed", "green light")
+            deny_words = ("not activated", "already taken", "slot is full", "cannot activate", "wait for", "declined")
+            async with httpx.AsyncClient(timeout=10.0, headers=headers) as wc:
+                for b in watch_list:
+                    m = GH_ISSUE_RE.match(b.get("url") or "")
+                    if not m:
+                        continue
+                    owner, repo, num = m.group(1), m.group(2), m.group(3)
+                    try:
+                        cr = await wc.get(f"https://api.github.com/repos/{owner}/{repo}/issues/{num}/comments?per_page=50")
+                        if cr.status_code in {403, 429}:
+                            break
+                        if cr.status_code != 200:
+                            continue
+                        comments_list = cr.json() if isinstance(cr.json(), list) else []
+                        my_idx = -1
+                        for idx, c in enumerate(comments_list):
+                            if str((c.get("user") or {}).get("login") or "").lower() == my_login:
+                                my_idx = idx
+                        if my_idx < 0:
+                            continue
+                        # Check replies AFTER your comment from repo owner/member/collaborator mentioning you
+                        activated = False
+                        for c in comments_list[my_idx + 1:]:
+                            assoc = str(c.get("author_association") or "").upper()
+                            author = str((c.get("user") or {}).get("login") or "").lower()
+                            if assoc not in {"OWNER", "MEMBER", "COLLABORATOR"} and author != owner.lower():
+                                continue
+                            txt = str(c.get("body") or "").lower()
+                            if my_login not in txt and f"@{my_login}" not in txt:
+                                continue
+                            if any(d in txt for d in deny_words):
+                                continue
+                            if any(a in txt for a in approve_words):
+                                activated = True
+                                break
+                        if activated:
+                            activated_count += 1
+                            prev_note = str(b.get("competition_note") or "")
+                            update_job(b["id"], {
+                                "competition_note": f"ACTIVATED FOR YOU (@{my_login}) — click Solve now!",
+                                "win_score": max(90, int(b.get("win_score") or 56)),
+                            })
+                            if "ACTIVATED FOR YOU" not in prev_note:
+                                log_event(
+                                    f"ACTIVATED FOR YOU! {owner}/{repo}#{num} — maintainer approved @{my_login}! Click Solve now.",
+                                    level="success",
+                                    source="tracker",
+                                )
+                        else:
+                            waiting_count += 1
+                            update_job(b["id"], {
+                                "competition_note": f"Waiting for activation (@{my_login} commented) — auto-checking...",
+                            })
+                    except Exception:
+                        continue
+
     submitted_agents = [a for a in list_spawned_agents(limit=80) if GH_PR_RE.match(a.get("pr_compare_url") or "")]
     if submitted_agents:
         async with httpx.AsyncClient(timeout=10.0, headers=headers) as client:
@@ -347,4 +430,6 @@ async def sync_upstream_bounty_statuses(max_checks: int = 12) -> dict[str, Any]:
         "assigned_detected": assigned_count,
         "prs_tracked": prs_tracked,
         "prs_merged": prs_merged,
+        "activated_for_you": activated_count,
+        "waiting_activation": waiting_count,
     }
