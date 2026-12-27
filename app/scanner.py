@@ -950,6 +950,9 @@ async def run_bounty_scan(sources: list[str] | None = None) -> dict[str, Any]:
             items = outcome
             added_here = 0
             for bounty in items:
+                # Strict Crypto & INR only: skip USD-only listings (user has no USD payout rail)
+                if bounty.get("chain_match") not in {"matched", "check"} or str(bounty.get("currency") or "").upper() == "USD":
+                    continue
                 if upsert_discovered_job(bounty):
                     added_here += 1
                     new_ids.append(bounty["id"])

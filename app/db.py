@@ -293,6 +293,27 @@ def purge_trap_and_honeypot_bounties() -> int:
         return cur.rowcount or 0
 
 
+def purge_usd_only_bounties() -> int:
+    """Remove USD-only bounties (no USD payout rail configured) so the app focuses strictly on Crypto & INR."""
+    with get_conn() as conn:
+        ids = [
+            r["id"]
+            for r in conn.execute(
+                """
+                SELECT id FROM jobs
+                WHERE status NOT IN ('submitted', 'paid')
+                  AND (chain_match = 'usd_only' OR (UPPER(COALESCE(currency, '')) = 'USD' AND chain_match NOT IN ('matched', 'check')))
+                """
+            ).fetchall()
+        ]
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        conn.execute(f"DELETE FROM spawned_agents WHERE bounty_id IN ({placeholders})", ids)
+        cur = conn.execute(f"DELETE FROM jobs WHERE id IN ({placeholders})", ids)
+        return cur.rowcount or 0
+
+
 def recover_stale_jobs_and_agents() -> tuple[int, int]:
     """Recover jobs/agents left stuck in working/coding after a crash or server restart."""
     now = utc_now()

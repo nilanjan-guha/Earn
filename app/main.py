@@ -58,6 +58,7 @@ from app.db import (
     purge_noise_bounties,
     purge_non_bounty_jobs,
     purge_trap_and_honeypot_bounties,
+    purge_usd_only_bounties,
     recover_stale_jobs_and_agents,
     reset_stale_telemetry,
     update_job,
@@ -294,6 +295,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     removed = purge_non_bounty_jobs()
     noise_removed = purge_noise_bounties()
     traps_removed = purge_trap_and_honeypot_bounties()
+    usd_removed = purge_usd_only_bounties()
     reset_stale_telemetry()
     cleanup_agent_workspaces()
     _backfill_bounty_currencies()
@@ -303,9 +305,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             level="warn",
             source="system",
         )
-    if removed or noise_removed or traps_removed:
+    if removed or noise_removed or traps_removed or usd_removed:
         log_event(
-            f"Shield cleanup: purged {removed} non-bounty, {noise_removed} unfunded/proposal, {traps_removed} honeypot/trap listings.",
+            f"Shield cleanup: purged {removed} non-bounty, {noise_removed} unfunded/proposal, {traps_removed} honeypot/trap, {usd_removed} USD-only listings.",
             level="info",
             source="shield",
         )
