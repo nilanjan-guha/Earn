@@ -27,6 +27,7 @@ from qrcode.image.pil import PilImage
 
 from app.ai_router import generate_ai_response
 from app.config import AGENTS_DIR, DELIVERABLES_DIR, get_runtime_config
+from app.hexbrain import build_hexbrain_context_for_bounty
 from app.scanner import detect_trap_or_injection
 from app.db import (
     add_ledger_entry,
@@ -324,6 +325,7 @@ def scan_content_for_security_issues(text: str, cfg: dict[str, Any] | None = Non
         "cloudflare_api_token",
         "freellmapi_api_key",
         "devto_api_key",
+        "hexbrain_api_key",
         "muapi_api_key",
         "telegram_api_hash",
         "user_upi_id",
@@ -1076,6 +1078,14 @@ async def spawn_specialist_agent_for_bounty(
                 "</untrusted_repo_data>\n"
             )
 
+        # Enrich authorized bug-bounty & security-audit tasks with HexBrain AI defensive intel
+        hexbrain_block = ""
+        if source == "bug_bounty" or archetype == "security_audit":
+            hb_txt = await build_hexbrain_context_for_bounty(bounty)
+            if hb_txt:
+                hexbrain_block = f"\n<hexbrain_reference_data>\n{hb_txt}\n</hexbrain_reference_data>\n"
+                log_event(f"[{agent_id}] Loaded HexBrain AI reference intel for authorized audit.", level="info", source="hexbrain")
+
         # Autonomous Multi-Round Self-Evolving Loop (uses playbook winner first, then escalates!)
         first_prov = (
             playbook["best_provider"]
@@ -1114,7 +1124,7 @@ async def spawn_specialist_agent_for_bounty(
                 round_prompt = (
                     f"Specialist Agent: {agent_name}\nBounty: {bounty['title']}\nReward: {bounty['budget_text']} ({currency})\n"
                     f"URL: {bounty['url']}\nUser Note: {manual_note or 'Produce a genuine, surgical, minimal, merge-ready patch matching repo style & tests.'}\n\n"
-                    f"<untrusted_issue_data>\n{full_issue_text[:4500]}\n</untrusted_issue_data>\n{repo_context_block}"
+                    f"<untrusted_issue_data>\n{full_issue_text[:4500]}\n</untrusted_issue_data>\n{hexbrain_block}{repo_context_block}"
                 )
             else:
                 log_event(

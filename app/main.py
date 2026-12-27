@@ -61,6 +61,14 @@ from app.scanner import (
     quick_scam_check,
     run_bounty_scan,
 )
+from app.hexbrain import (
+    find_cves,
+    get_program_history,
+    get_testing_playbook,
+    get_vulnerability_classes,
+    is_hexbrain_configured,
+    search_disclosed_reports,
+)
 from app.tracker import fetch_wallet_tracker, get_cached_wallet_tracker, sync_upstream_bounty_statuses
 
 STATIC_DIR = BASE_DIR / "static"
@@ -498,6 +506,54 @@ async def get_models(refresh: bool = False):
 @app.get("/api/providers/health")
 async def providers_health():
     return await check_providers_health()
+
+
+@app.get("/api/hexbrain/status")
+async def hexbrain_status():
+    if not is_hexbrain_configured():
+        return {"configured": False, "classes": []}
+    try:
+        classes = await get_vulnerability_classes()
+        return {"configured": True, "classes": classes}
+    except Exception as exc:
+        return {"configured": True, "error": str(exc)[:160], "classes": []}
+
+
+@app.get("/api/hexbrain/playbook")
+async def hexbrain_playbook(topic: str = Query(default="SSRF", min_length=2, max_length=80)):
+    try:
+        return await get_testing_playbook(topic)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/hexbrain/program")
+async def hexbrain_program(name: str = Query(..., min_length=2, max_length=80)):
+    try:
+        return await get_program_history(name)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/hexbrain/reports")
+async def hexbrain_reports(
+    q: str = Query(default=""),
+    topic: str = Query(default=""),
+    program: str = Query(default=""),
+    min_severity: str = Query(default=""),
+):
+    try:
+        return await search_disclosed_reports(query=q, topic=topic, program=program, min_severity=min_severity)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/hexbrain/cves")
+async def hexbrain_cves(tech: str = Query(..., min_length=2, max_length=120)):
+    try:
+        return await find_cves(tech)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/settings")
