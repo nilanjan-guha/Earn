@@ -634,20 +634,35 @@ async def _fetch_github_bounties(client: httpx.AsyncClient, skills: list[str]) -
     return bounties
 
 
+ALLOWED_SUPERTEAM_REGIONS = {"", "global", "worldwide", "india", "apac", "asia"}
+
+
 async def _fetch_superteam_bounties(client: httpx.AsyncClient, skills: list[str]) -> list[dict[str, Any]]:
     status_code, items, _ = await _get_json_etag(
         client, "https://earn.superteam.fun/api/listings/?take=40&status=open"
     )
     if status_code != 200 or not isinstance(items, list):
         return []
+
+    open_items = [it for it in items if not it.get("isWinnersAnnounced") and it.get("title") and it.get("slug")]
+    detail_res = await asyncio.gather(
+        *[_get_json_etag(client, f"https://earn.superteam.fun/api/listings/details/{it['slug']}") for it in open_items[:25]],
+        return_exceptions=True,
+    )
+
     bounties: list[dict[str, Any]] = []
-    for it in items:
-        if it.get("isWinnersAnnounced"):
-            continue
+    for idx, it in enumerate(open_items[:25]):
         title = (it.get("title") or "").strip()
         slug = (it.get("slug") or "").strip()
-        if not title or not slug:
+        detail: dict[str, Any] = {}
+        dr = detail_res[idx] if idx < len(detail_res) else None
+        if not isinstance(dr, BaseException) and dr and dr[0] == 200 and isinstance(dr[1], dict):
+            detail = dr[1]
+
+        region = str(detail.get("region") or "").strip()
+        if region.lower() not in ALLOWED_SUPERTEAM_REGIONS:
             continue
+
         amt = it.get("rewardAmount") or it.get("maxRewardAsk") or 0
         token = (it.get("token") or "USDC").upper()
         reward = f"{amt} {token}" if amt else f"Paid {token}"
@@ -656,10 +671,12 @@ async def _fetch_superteam_bounties(client: httpx.AsyncClient, skills: list[str]
         deadline = (it.get("deadline") or "")[:10]
         url = f"https://earn.superteam.fun/listings/{it.get('type', 'bounty')}/{slug}/"
         raw_access = str(it.get("agentAccess") or "").strip()
+        full_detail = strip_html(str(detail.get("description") or "") + " " + str(detail.get("requirements") or ""), 2000)
         desc = (
             f"Open Crypto Bounty on Superteam Earn hosted by {sponsor}.\n"
-            f"Reward: {reward} | Deadline: {deadline or 'Open'} | Existing Submissions: {sub_count}.\n"
-            f"Category: {it.get('type', 'bounty')} | Agent Access: {raw_access or 'standard'}."
+            f"Region: {region or 'Global'} | Reward: {reward} | Deadline: {deadline or 'Open'} | Existing Submissions: {sub_count}.\n"
+            f"Category: {it.get('type', 'bounty')} | Agent Access: {raw_access or 'standard'}.\n"
+            + (f"\nRequirements/Details:\n{full_detail}" if full_detail else "")
         )
         fit = compute_skill_fit(title, [token, "crypto", "writing", "coding"], desc, skills)
         pay = detect_currency_network_and_payout(reward, title, desc, "superteam_bounty")

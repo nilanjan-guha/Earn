@@ -273,6 +273,35 @@ async def verify_bounty_legitimacy(bounty_id_or_dict: str | dict[str, Any]) -> d
         except Exception:
             pass
 
+    elif bounty.get("source") == "superteam_bounty":
+        sm = re.search(r"superteam\.fun/listings/[^/]+/([^/?#]+)", url)
+        if sm:
+            slug = sm.group(1).strip()
+            try:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(connect=5.0, read=8.0, write=5.0, pool=5.0),
+                    headers={"User-Agent": "EarnLegitAgent/1.0"},
+                    follow_redirects=True,
+                ) as client:
+                    dr = await client.get(f"https://earn.superteam.fun/api/listings/details/{slug}")
+                    if dr.status_code == 200:
+                        dd = dr.json()
+                        region = str(dd.get("region") or "").strip()
+                        if region and region.lower() not in {"global", "worldwide", "india", "apac", "asia"}:
+                            verdict = {
+                                "legit_status": "FAKE_OR_MIRROR",
+                                "legit_reason": f"Regional listing: ONLY open to {region} (not eligible from India).",
+                                "manual_steps": [f"SKIP — this Superteam bounty is ONLY open to people in {region}."],
+                            }
+                            update_job(bid, {
+                                "legit_status": verdict["legit_status"],
+                                "legit_reason": verdict["legit_reason"],
+                                "manual_steps": json.dumps(verdict["manual_steps"]),
+                            })
+                            return verdict
+            except Exception:
+                pass
+
     ags = get_agents_for_bounty(bid)
     has_pr_button = any(
         a.get("status") == "completed"
