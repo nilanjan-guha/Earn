@@ -459,8 +459,8 @@ async def shutdown_server():
 async def get_state(status: str = "all", source: str = "all"):
     cfg = get_public_config()
     models = await list_all_models(force_refresh=False)
-    bounties = list_jobs(status=status, source=source, limit=250)
     all_bounties = list_jobs(status="all", source="all", limit=500)
+    bounties = all_bounties if (status == "all" and source == "all") else list_jobs(status=status, source=source, limit=500)
     agents = list_spawned_agents(limit=80)
     wallet = get_cached_wallet_tracker()
     leaderboard = get_model_leaderboard()

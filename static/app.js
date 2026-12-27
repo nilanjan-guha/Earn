@@ -484,9 +484,12 @@ function render() {
     : "Model: —";
 
   // Filter pill labels
+  const matchedVisibleCount = (bounties || []).filter(
+    (b) => (b.chain_match === "matched" || b.chain_match === "check") && !["FAKE_OR_MIRROR", "CROWDED"].includes(String(b.legit_status || ""))
+  ).length;
   const pillLabels = {
     solved: `Claimable (${claimableList.length})`,
-    matched: `Crypto/INR (${counts.matched || 0})`,
+    matched: `Crypto/INR (${matchedVisibleCount})`,
     working: `Solving (${counts.working || 0})`,
     highwin: "High Win",
     all: `All (${counts.total || 0})`,
