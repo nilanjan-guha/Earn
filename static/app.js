@@ -516,6 +516,7 @@ function render() {
         (b) =>
           String(b.title || "").toLowerCase().includes(q) ||
           String(b.company || "").toLowerCase().includes(q) ||
+          String(b.url || "").toLowerCase().includes(q) ||
           String(b.currency || "").toLowerCase().includes(q) ||
           String(b.network || "").toLowerCase().includes(q)
       );
@@ -591,13 +592,18 @@ function render() {
             else if (String(ag.review_notes || "").includes("Critic check failed")) blockReason = "Critic Offline";
             else if (score < 70) blockReason = `Critic ${score}/100`;
 
+            const isSocialOrContent =
+              b.source === "superteam_bounty" ||
+              /\b(?:twitter|tweet|thread|x post|blog|article|copywriting|video script)\b/i.test(String(b.title || ""));
             const primaryBtn = alreadySubmitted
               ? `<a class="btn sm violet" href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">PR Opened ↗</a>${canCloseBadPr ? `<button type="button" class="btn sm rose" data-close-pr="${esc(ag.id)}" ${isSubmitting ? "disabled" : ""}>${isSubmitting ? "Closing..." : "Close PR &amp; Remove"}</button>` : ""}`
               : prAllowed
               ? `<button type="button" class="btn sm emerald" data-open-submit="${esc(ag.id)}">Review &amp; Submit PR</button>`
               : ag.repo_cloned
               ? `<button type="button" class="btn sm" disabled title="${esc(ag.review_notes || blockReason)}">Blocked (${esc(blockReason)})</button>${!restricted ? `<button type="button" class="btn sm primary" data-solve-now="${esc(b.id)}">Re-Solve</button>` : ""}`
-              : `${href ? `<a class="btn sm primary" href="${esc(href)}" target="_blank" rel="noopener noreferrer">Open Bounty ↗</a>` : ""}<button type="button" class="btn sm emerald" data-open-x="${esc(ag.id)}">${openXThreads.has(ag.id) ? "Hide X Helper" : "Post in X ↗"}</button><button type="button" class="btn sm" data-copy-post="${esc(ag.id)}">Copy Post</button><button type="button" class="btn sm" data-copy-claim="${esc(ag.id)}">Copy Claim</button>`;
+              : isSocialOrContent
+              ? `${href ? `<a class="btn sm primary" href="${esc(href)}" target="_blank" rel="noopener noreferrer">Open Bounty ↗</a>` : ""}<button type="button" class="btn sm emerald" data-open-x="${esc(ag.id)}">${openXThreads.has(ag.id) ? "Hide X Helper" : "Post in X ↗"}</button><button type="button" class="btn sm" data-copy-post="${esc(ag.id)}">Copy Post</button><button type="button" class="btn sm" data-copy-claim="${esc(ag.id)}">Copy Claim</button>`
+              : `${href ? `<a class="btn sm primary" href="${esc(href)}" target="_blank" rel="noopener noreferrer">Open Bounty ↗</a>` : ""}${!restricted ? `<button type="button" class="btn sm" data-solve-now="${esc(b.id)}">Re-Solve</button>` : ""}<button type="button" class="btn sm" data-copy-claim="${esc(ag.id)}">Copy Claim</button>`;
 
             actionsHtml = `
               <div class="card-actions">
