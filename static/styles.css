@@ -52,6 +52,7 @@ body {
   display: flex;
   flex-direction: column;
   min-height: 100vh;
+  overflow-x: hidden;
 }
 
 a { color: var(--accent); text-decoration: none; }
@@ -221,11 +222,12 @@ a:hover { text-decoration: underline; }
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 10px 12px;
+  padding: 9px 12px;
   border-bottom: 1px solid var(--border);
   background: rgba(21, 33, 58, 0.55);
   flex-wrap: wrap;
 }
+.topbar, .stats-bar, .wallet-card, .pane { min-width: 0; max-width: 100%; }
 
 .scroll-pane {
   flex: 1;

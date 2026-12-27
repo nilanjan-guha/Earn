@@ -173,10 +173,11 @@ function renderLogs(logs) {
 
 function isClaimableCard(b, ag) {
   if (!["ready_for_review", "submitted", "paid"].includes(b.status)) return false;
+  // ALWAYS keep PRs you already submitted or got paid for visible!
+  if (b.status === "submitted" || b.status === "paid") return true;
   if (["FAKE_OR_MIRROR", "CROWDED"].includes(String(b.legit_status || ""))) return false;
   if (["usd_only", "mismatch"].includes(String(b.chain_match || ""))) return false;
   if (String(b.competition_note || "").startsWith("ASSIGNED to @")) return false;
-  if (b.status === "submitted" || b.status === "paid") return true;
   if (!ag || ag.status !== "completed") return false;
   const acc = String(b.agent_access || "CHECK_RULES").toUpperCase();
   const hasRealPatch = Array.isArray(ag.files_created) && ag.files_created.includes("solution.patch");
@@ -207,9 +208,10 @@ function renderFailedAgents(agents, bounties, bountiesById) {
   const failed = (agents || []).filter((a) => a.status === "failed");
   const blocked = (bounties || []).filter(
     (b) =>
-      b.legit_status === "FAKE_OR_MIRROR" ||
-      b.legit_status === "CROWDED" ||
-      (b.status === "ready_for_review" && !isClaimableCard(b, (agents || []).find((a) => a.bounty_id === b.id && a.status === "completed")))
+      !["submitted", "paid"].includes(b.status) &&
+      (b.legit_status === "FAKE_OR_MIRROR" ||
+        b.legit_status === "CROWDED" ||
+        (b.status === "ready_for_review" && !isClaimableCard(b, (agents || []).find((a) => a.bounty_id === b.id && a.status === "completed"))))
   );
   if (!failed.length && !blocked.length) return `<div class="panel muted-text">Nothing hidden or failed right now.</div>`;
   const failedHtml = failed
@@ -335,9 +337,10 @@ function render() {
     (agents || []).filter((a) => a.status === "failed").length +
     (bounties || []).filter(
       (b) =>
-        b.legit_status === "FAKE_OR_MIRROR" ||
-        b.legit_status === "CROWDED" ||
-        (b.status === "ready_for_review" && !isClaimableCard(b, agentByBounty[b.id]))
+        !["submitted", "paid"].includes(b.status) &&
+        (b.legit_status === "FAKE_OR_MIRROR" ||
+          b.legit_status === "CROWDED" ||
+          (b.status === "ready_for_review" && !isClaimableCard(b, agentByBounty[b.id])))
     ).length;
 
   // KPIs
