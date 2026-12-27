@@ -571,16 +571,54 @@ function render() {
           const isManualClaim = !ag?.repo_cloned || ["HUMAN_ONLY", "NO_AI_POLICY"].includes(acc);
           const isFakeOrMirror = String(b.legit_status || "").toUpperCase() === "FAKE_OR_MIRROR";
           const isBadFlagged = ["FAKE_OR_MIRROR", "CROWDED"].includes(String(b.legit_status || "").toUpperCase());
-          const stepsHtml = stepsOpen && stepsList.length
-            ? `<div class="steps-drawer">
+          const prOpenNote = /^PR #\d+ OPEN/i.test(String(b.competition_note || ""));
+          let stepsHtml = "";
+          if (stepsOpen) {
+            if (isWaitingActivation) {
+              stepsHtml = `<div class="steps-drawer">
+                <div class="steps-head">
+                  <span>&#10003; Step 1 Done — Waiting for owner reply</span>
+                  <span class="pill amber">NOTHING TO DO</span>
+                </div>
+                <div class="legit-reason">Your activation comment is live on GitHub. Your agent auto-checks every scan cycle — when the owner replies YES, this card turns green (<strong>ACTIVATED — SOLVE!</strong>) automatically.</div>
+                <div class="claim-safety-note">After merge &amp; approval: claim ONLY via official link / ${esc(claimSafetyNote(b, claimAddr))}</div>
+              </div>`;
+            } else if (isActivatedForYou && b.status === "discovered") {
+              stepsHtml = `<div class="steps-drawer">
+                <div class="steps-head">
+                  <span>&#10003; Activated! Ready to build</span>
+                  <span class="pill green">ACTION: SOLVE</span>
+                </div>
+                <div class="legit-reason">The maintainer approved you! Click <strong>Solve</strong> on this card (or tell Antigravity if the repo is &gt;200 MB) to build and submit the PR.</div>
+              </div>`;
+            } else if (isMerged) {
+              stepsHtml = `<div class="steps-drawer">
+                <div class="steps-head">
+                  <span>&#10003; PR Merged — Ready to Claim Money!</span>
+                  <span class="pill green">CLAIM PAYOUT</span>
+                </div>
+                <div class="legit-reason">Your PR was merged upstream. Claim your <strong>${esc(b.budget_text || cur)}</strong> now and convert to INR inside CoinDCX.</div>
+                <div class="claim-safety-note">${esc(claimSafetyNote(b, claimAddr))}</div>
+              </div>`;
+            } else if (b.status === "submitted" && prOpenNote && !isFakeOrMirror) {
+              stepsHtml = `<div class="steps-drawer">
+                <div class="steps-head">
+                  <span>&#10003; PR Submitted — Waiting for Merge</span>
+                  <span class="pill violet">AUTO-TRACKING</span>
+                </div>
+                <div class="legit-reason">Nothing to do right now. Your agent auto-checks this PR every scan and alerts you the moment it merges so you can claim your payout.</div>
+              </div>`;
+            } else if (stepsList.length) {
+              stepsHtml = `<div class="steps-drawer">
                 <div class="steps-head">
                   <span>${isFakeOrMirror ? "Not a real bounty — Do Not Submit / Close PR:" : isBadFlagged ? "Crowded issue — low win chance:" : isManualClaim ? "Auto-claim not possible — Exact Manual Steps:" : "How to Submit &amp; Claim:"}</span>
                   <span class="pill ${isFakeOrMirror ? "rose" : isBadFlagged ? "amber" : isManualClaim ? "amber" : "green"}">${isFakeOrMirror ? "SKIP / CLOSE" : isBadFlagged ? "CROWDED" : isManualClaim ? "MANUAL CLAIM" : "1-CLICK PR"}</span>
                 </div>
                 <ol>${stepsList.map((st) => `<li>${esc(st)}</li>`).join("")}</ol>
                 ${isFakeOrMirror ? "" : `<div class="claim-safety-note">${esc(claimSafetyNote(b, claimAddr))}</div>`}
-              </div>`
-            : "";
+              </div>`;
+            }
+          }
 
           let actionsHtml = "";
           let confirmBoxHtml = "";
@@ -658,8 +696,8 @@ function render() {
                 <span class="repo-tag">${esc(b.company || b.source)}${b.competition_note ? " · " + esc(b.competition_note.slice(0, 48)) : ""}</span>
                 <div class="action-group">
                   <button type="button" class="btn sm" data-check-legit="${esc(b.id)}">Check</button>
-                  <button type="button" class="btn sm" data-toggle-steps="${esc(b.id)}">${stepsOpen ? "Hide Claim Steps ▴" : "How to Claim ▾"}</button>
-                  <button type="button" class="btn sm primary" data-solve-now="${esc(b.id)}">${ag?.status === "failed" ? "Retry" : "Solve"}</button>
+                  <button type="button" class="btn sm" data-toggle-steps="${esc(b.id)}">${stepsOpen ? "Hide Status ▴" : isWaitingActivation || isMerged ? "Status ▾" : "How to Claim ▾"}</button>
+                  ${isWaitingActivation ? `<button type="button" class="btn sm" disabled title="Waiting for maintainer activation on GitHub">Waiting Reply</button>` : `<button type="button" class="btn sm ${isActivatedForYou ? "emerald" : "primary"}" data-solve-now="${esc(b.id)}">${ag?.status === "failed" ? "Retry" : isActivatedForYou ? "Solve Now" : "Solve"}</button>`}
                   ${href ? `<a class="btn sm" href="${esc(href)}" target="_blank" rel="noopener noreferrer">Open ↗</a>` : ""}
                 </div>
               </div>
