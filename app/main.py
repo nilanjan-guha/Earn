@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-import signal
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -40,6 +40,7 @@ from app.db import (
     list_logs,
     list_payment_alerts,
     list_spawned_agents,
+    list_strategy_memory,
     log_event,
     mark_payment_alerts_seen,
     purge_noise_bounties,
@@ -74,6 +75,7 @@ class OrchestratorState:
         self.auto_spawn_session_cap: int = 6
         self.scanning: bool = False
         self.solving_batch: bool = False
+        self.solving_started_at: float = 0.0
         self.last_error: str = ""
         self.last_scan_at: str = ""
         self.last_result: dict[str, Any] = {}
@@ -125,9 +127,10 @@ def _backfill_bounty_currencies() -> None:
 
 
 async def _run_autopilot_solve_batch(max_count: int = 2) -> int:
-    if orch.solving_batch:
+    if orch.solving_batch and (time.time() - orch.solving_started_at) < 420.0:
         return 0
     orch.solving_batch = True
+    orch.solving_started_at = time.time()
     solved = 0
     sem = asyncio.Semaphore(2)
     try:
@@ -168,11 +171,14 @@ async def _run_autopilot_solve_batch(max_count: int = 2) -> int:
                         next_prov = "auto"
                         next_mode = "unrestricted"
 
-                    res = await spawn_specialist_agent_for_bounty(
-                        bounty_id=bounty["id"],
-                        task_mode=next_mode,
-                        provider_override=next_prov,
-                        skip_if_claimed=True,
+                    res = await asyncio.wait_for(
+                        spawn_specialist_agent_for_bounty(
+                            bounty_id=bounty["id"],
+                            task_mode=next_mode,
+                            provider_override=next_prov,
+                            skip_if_claimed=True,
+                        ),
+                        timeout=300.0,
                     )
                     if res.get("skipped"):
                         return 0
@@ -404,7 +410,7 @@ async def shutdown_server():
 
     async def _stop_soon() -> None:
         await asyncio.sleep(0.35)
-        os.kill(os.getpid(), signal.SIGINT)
+        os._exit(0)
 
     asyncio.create_task(_stop_soon())
     return {"ok": True, "message": "Server stopping cleanly."}
@@ -457,6 +463,7 @@ async def get_state(status: str = "all", source: str = "all"):
         "payment_alerts": list_payment_alerts(only_unseen=True, limit=20),
         "best_model": leaderboard[0] if leaderboard else None,
         "model_leaderboard": leaderboard,
+        "strategy_memory": list_strategy_memory(12),
         "ledger": get_ledger_summary(cfg["manual_budget_cap_inr"]),
         "custom_feeds": list_custom_feeds(),
         "logs": list_logs(80),

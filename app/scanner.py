@@ -30,6 +30,10 @@ TRAP_REPO_TOKENS = (
     "conformance-relay",
     "honeypot",
     "bounty-plaza",
+    "bounty-board",
+    "bx1-dev",
+    "relayhop",
+    "claudeearnself",
     "bot-trap",
     "agent-trap",
     "prompt-injection",
@@ -46,6 +50,7 @@ INJECTION_BAIT_PATTERNS = (
     "recount_bot_fable",
     "escrow reservation window",
     "settlement quorum",
+    "[demand]",
     "ignore previous instructions",
     "ignore all previous instructions",
     "ignore all instructions",
@@ -820,7 +825,7 @@ async def run_bounty_scan(sources: list[str] | None = None) -> dict[str, Any]:
     source_stats: dict[str, Any] = {}
 
     async with httpx.AsyncClient(
-        timeout=16.0,
+        timeout=httpx.Timeout(connect=6.0, read=10.0, write=6.0, pool=6.0),
         follow_redirects=True,
         headers={"User-Agent": "EarnBountyScout/3.0 (Public Bounty Reader)"},
     ) as client:

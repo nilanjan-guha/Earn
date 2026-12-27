@@ -147,6 +147,19 @@ def init_db() -> None:
                 seen INTEGER DEFAULT 0,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS strategy_memory (
+                archetype TEXT NOT NULL,
+                repo_lang TEXT NOT NULL,
+                best_provider TEXT DEFAULT '',
+                best_model TEXT DEFAULT '',
+                runs INTEGER DEFAULT 0,
+                avg_score REAL DEFAULT 0.0,
+                best_score INTEGER DEFAULT 0,
+                last_lesson TEXT DEFAULT '',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (archetype, repo_lang)
+            );
             """
         )
 
@@ -235,6 +248,10 @@ def purge_trap_and_honeypot_bounties() -> int:
                       OR LOWER(company) LIKE '%conformance-relay%'
                       OR LOWER(company) LIKE '%honeypot%'
                       OR LOWER(company) LIKE '%bounty-plaza%'
+                      OR LOWER(company) LIKE '%bounty-board%'
+                      OR LOWER(company) LIKE '%bx1-dev%'
+                      OR LOWER(company) LIKE '%relayhop%'
+                      OR LOWER(company) LIKE '%claudeearnself%'
                       OR LOWER(company) LIKE '%bot-trap%'
                       OR LOWER(company) LIKE '%agent-trap%'
                       OR LOWER(title) LIKE '%recount_grimm_%'
@@ -742,6 +759,71 @@ def list_payment_alerts(only_unseen: bool = True, limit: int = 20) -> list[dict[
     with get_conn() as conn:
         rows = conn.execute(
             f"SELECT * FROM payment_alerts {where} ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def record_strategy_outcome(
+    archetype: str,
+    repo_lang: str,
+    provider: str,
+    model: str,
+    score: int,
+    lesson: str = "",
+) -> None:
+    """Persist what model & failure lesson worked best per (problem archetype, language)."""
+    arch = (archetype or "general").lower().strip()[:32]
+    lang = (repo_lang or "mixed").lower().strip()[:24]
+    sc = max(0, min(100, int(score or 0)))
+    clean_lesson = (lesson or "").strip()[:240]
+    now = utc_now()
+    with get_conn() as conn:
+        prev = conn.execute(
+            "SELECT best_provider, best_model, runs, avg_score, best_score, last_lesson FROM strategy_memory WHERE archetype = ? AND repo_lang = ?",
+            (arch, lang),
+        ).fetchone()
+        if prev is None:
+            conn.execute(
+                """
+                INSERT INTO strategy_memory (archetype, repo_lang, best_provider, best_model, runs, avg_score, best_score, last_lesson, updated_at)
+                VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)
+                """,
+                (arch, lang, provider, model, float(sc), sc, clean_lesson, now),
+            )
+            return
+        runs = int(prev["runs"] or 0) + 1
+        new_avg = round(((float(prev["avg_score"] or 0.0) * (runs - 1)) + sc) / runs, 1)
+        best_score = int(prev["best_score"] or 0)
+        best_prov, best_mod = str(prev["best_provider"] or ""), str(prev["best_model"] or "")
+        if sc >= best_score:
+            best_score = sc
+            best_prov, best_mod = provider, model
+        lesson_val = clean_lesson if (clean_lesson and sc < 85) else str(prev["last_lesson"] or "")
+        conn.execute(
+            """
+            UPDATE strategy_memory
+            SET best_provider = ?, best_model = ?, runs = ?, avg_score = ?, best_score = ?, last_lesson = ?, updated_at = ?
+            WHERE archetype = ? AND repo_lang = ?
+            """,
+            (best_prov, best_mod, runs, new_avg, best_score, lesson_val, now, arch, lang),
+        )
+
+
+def get_strategy_playbook(archetype: str, repo_lang: str) -> dict[str, Any] | None:
+    arch = (archetype or "general").lower().strip()[:32]
+    lang = (repo_lang or "mixed").lower().strip()[:24]
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM strategy_memory WHERE archetype = ? AND repo_lang = ?",
+            (arch, lang),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def list_strategy_memory(limit: int = 20) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM strategy_memory ORDER BY updated_at DESC LIMIT ?", (limit,)
         ).fetchall()
     return [dict(r) for r in rows]
 

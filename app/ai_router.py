@@ -305,7 +305,7 @@ def _extract_gemini_text(interaction: Any) -> str:
 def _call_gemini_sync(prompt: str, system_instruction: str, model: str, api_key: str) -> str:
     from google import genai
 
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(api_key=api_key, http_options={"timeout": 55_000})
     kwargs: dict[str, Any] = {
         "model": model,
         "input": prompt,
@@ -486,10 +486,10 @@ def _build_route_plan(
         ]
     if mode == "fast_triage":
         return [
-            ("cloudflare", model_override or default_for("cloudflare")),
             ("gemini", "gemini-3.5-flash-lite"),
             ("abliteration", "abliterated-model-large-flash-v2"),
-            ("openrouter", "openrouter/free"),
+            ("gemini", default_for("gemini")),
+            ("cloudflare", model_override or default_for("cloudflare")),
         ]
     if mode == "coding":
         return [
@@ -516,12 +516,30 @@ def _build_route_plan(
 
 
 PROVIDER_TIMEOUT_SEC = {
-    "abliteration": 90.0,
-    "gemini": 95.0,
-    "openrouter": 45.0,
-    "cloudflare": 45.0,
-    "freellmapi": 20.0,
+    "abliteration": 75.0,
+    "gemini": 65.0,
+    "openrouter": 35.0,
+    "cloudflare": 35.0,
+    "freellmapi": 15.0,
 }
+
+_provider_fails: dict[str, int] = {}
+_provider_cooldown_until: dict[str, float] = {}
+
+
+def _provider_in_cooldown(prov: str) -> bool:
+    return time.time() < _provider_cooldown_until.get(prov, 0.0)
+
+
+def _record_provider_health(prov: str, ok: bool) -> None:
+    if ok:
+        _provider_fails[prov] = 0
+        _provider_cooldown_until.pop(prov, None)
+    else:
+        cnt = _provider_fails.get(prov, 0) + 1
+        _provider_fails[prov] = cnt
+        if cnt >= 2:
+            _provider_cooldown_until[prov] = time.time() + 300.0
 
 _telemetry_cache: dict[tuple[str, str], tuple[int, float]] = {}
 _telemetry_cache_ts: float = 0.0
@@ -600,10 +618,13 @@ async def generate_ai_response(
     plan = _build_route_plan(task_mode, provider_override, model_override, cfg)
     if (provider_override or "auto").lower().strip() == "auto":
         plan = _apply_adaptive_telemetry_order(plan)
+        active_plan = [p for p in plan if not _provider_in_cooldown(p[0])]
+        if active_plan:
+            plan = active_plan
 
     errors: list[str] = []
     for idx, (prov, mod) in enumerate(plan):
-        cap_sec = PROVIDER_TIMEOUT_SEC.get(prov, 60.0)
+        cap_sec = PROVIDER_TIMEOUT_SEC.get(prov, 55.0)
         try:
             if prov == "abliteration":
                 if not cfg["abliteration_api_key"]:
@@ -643,6 +664,7 @@ async def generate_ai_response(
             else:
                 raise RuntimeError(f"Unknown provider {prov}")
 
+            _record_provider_health(prov, True)
             fallback_note = ""
             if idx > 0 and errors:
                 fallback_note = f"Auto-failover from {plan[0][0]} ({errors[0][:70]}) → {prov}/{mod}"
@@ -656,8 +678,11 @@ async def generate_ai_response(
                 "latency_ms": int((time.perf_counter() - started) * 1000),
             }
         except TimeoutError:
+            _record_provider_health(prov, False)
             errors.append(f"{prov}/{mod}: timed out after {int(cap_sec)}s")
         except Exception as exc:
+            if "not configured" not in str(exc):
+                _record_provider_health(prov, False)
             errors.append(f"{prov}: {exc}")
 
     raise RuntimeError("All configured AI providers failed: " + " | ".join(errors))
@@ -686,7 +711,10 @@ async def check_providers_health() -> dict[str, Any]:
         keys = [k for k in [cfg["gemini_api_key"], cfg["gemini_api_key_backup"]] if k]
         if keys:
             try:
-                txt = await _call_gemini_with_backup("Reply OK", "", cfg["gemini_model"] or "gemini-helium")
+                txt = await asyncio.wait_for(
+                    _call_gemini_with_backup("Reply OK", "", cfg["gemini_model"] or "gemini-helium"),
+                    timeout=12.0,
+                )
                 results["gemini"] = {"ok": bool(txt), "detail": f"Live ({len(keys)} key(s), {cfg['gemini_model']})"}
             except Exception as e:
                 results["gemini"] = {"ok": False, "detail": str(e)[:90]}
