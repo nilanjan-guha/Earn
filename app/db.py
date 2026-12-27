@@ -252,6 +252,7 @@ def purge_trap_and_honeypot_bounties() -> int:
                       OR LOWER(company) LIKE '%bx1-dev%'
                       OR LOWER(company) LIKE '%relayhop%'
                       OR LOWER(company) LIKE '%claudeearnself%'
+                      OR LOWER(company) LIKE '%bountyscout%'
                       OR LOWER(company) LIKE '%bot-trap%'
                       OR LOWER(company) LIKE '%agent-trap%'
                       OR LOWER(title) LIKE '%recount_grimm_%'

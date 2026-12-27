@@ -421,6 +421,10 @@ def _verify_generated_files_sync(
                         ast_err = _check_python_ast_preserved(orig_res.stdout, src, rel)
                         if ast_err:
                             errors.append(ast_err)
+                    elif ext in {".ts", ".tsx", ".js", ".mjs"}:
+                        exp_err = _check_ts_exports_preserved(orig_res.stdout, src, rel)
+                        if exp_err:
+                            errors.append(exp_err)
             except Exception:
                 pass
 
@@ -701,8 +705,13 @@ async def _run_cross_model_critic(
     syntax_report: str,
     primary_provider: str,
 ) -> dict[str, Any]:
+    from app.ai_router import _model_in_cooldown
+
     critic_provider = "gemini" if primary_provider != "gemini" else "abliteration"
-    critic_mode = "standard" if critic_provider == "gemini" else "unrestricted"
+    # If preferred opposite provider is cooled down (e.g. 402 credits / 429), use auto live failover instead of failing!
+    if critic_provider == "abliteration" and _model_in_cooldown("abliteration", "arlen-1"):
+        critic_provider = "auto"
+    critic_mode = "standard" if critic_provider in {"gemini", "auto"} else "unrestricted"
     prompt = (
         f"Audit this proposed bounty solution strictly as a senior open-source maintainer.\n"
         f"Bounty: {bounty_title}\n"
@@ -1093,6 +1102,7 @@ async def spawn_specialist_agent_for_bounty(
         critic: dict[str, Any] = {"score": 0, "verdict": "", "issues": [], "critic_route": ""}
         improvement_history: list[dict[str, Any]] = []
         last_solve_res: dict[str, Any] = {"route": "", "model": "", "provider": "", "text": "", "latency_ms": 0}
+        best_snapshot: dict[str, Any] | None = None
 
         for round_idx in range(1, MAX_IMPROVEMENT_ROUNDS + 1):
             r_mode, r_prov, r_mod = escalation_plan[round_idx - 1]
@@ -1195,9 +1205,42 @@ async def spawn_specialist_agent_for_bounty(
                 }
             )
 
+            # Keep the BEST round across evolution (never overwrite a good R1:72 patch with a Critic outage R2:0!)
+            if (
+                best_snapshot is None
+                or (syntax_ok and not best_snapshot["syntax_ok"])
+                or (
+                    syntax_ok == best_snapshot["syntax_ok"]
+                    and critic["critic_route"] != "error"
+                    and critic["score"] >= best_snapshot["critic"]["score"]
+                )
+            ):
+                best_snapshot = {
+                    "critic": dict(critic),
+                    "syntax_ok": syntax_ok,
+                    "syntax_report": syntax_report,
+                    "patch_txt": patch_txt,
+                    "git_status_txt": git_status_txt,
+                    "diff_stat_summary": diff_stat_summary,
+                    "solve_res": dict(solve_res),
+                    "sol_rel_files": list(sol_rel_files),
+                    "applied_repo_paths": list(applied_repo_paths),
+                }
+
             # Stop early as soon as quality threshold & clean syntax are achieved!
             if syntax_ok and critic["score"] >= TARGET_CRITIC_SCORE:
                 break
+
+        if best_snapshot is not None:
+            critic = best_snapshot["critic"]
+            syntax_ok = best_snapshot["syntax_ok"]
+            syntax_report = best_snapshot["syntax_report"]
+            patch_txt = best_snapshot["patch_txt"]
+            git_status_txt = best_snapshot["git_status_txt"]
+            diff_stat_summary = best_snapshot["diff_stat_summary"]
+            last_solve_res = best_snapshot["solve_res"]
+            sol_rel_files = best_snapshot["sol_rel_files"]
+            applied_repo_paths = best_snapshot["applied_repo_paths"]
 
         rounds_run = len(improvement_history)
         repaired = rounds_run > 1
@@ -1393,6 +1436,22 @@ def _is_safe_stdlib_py_test(src: str) -> bool:
             if isinstance(fn, ast.Attribute) and fn.attr in forbidden_calls:
                 return False
     return True
+
+
+TS_EXPORT_RE = re.compile(
+    r"^\s*export\s+(?:async\s+)?(?:function|const|let|class|interface|type|enum)\s+([A-Za-z_][A-Za-z0-9_]*)",
+    re.MULTILINE,
+)
+
+
+def _check_ts_exports_preserved(orig_src: str, new_src: str, rel: str) -> str:
+    """Warn if a TS/JS patch deletes existing exported symbols (prevents destructive rewrites)."""
+    orig_exp = set(TS_EXPORT_RE.findall(orig_src))
+    new_exp = set(TS_EXPORT_RE.findall(new_src))
+    dropped = sorted(orig_exp - new_exp)
+    if dropped and len(orig_exp) >= 2:
+        return f"{rel}: Dropped existing TS/JS export(s): {', '.join(dropped[:5])}"
+    return ""
 
 
 def _check_python_ast_preserved(orig_src: str, new_src: str, rel: str) -> str:

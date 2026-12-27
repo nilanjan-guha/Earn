@@ -34,6 +34,7 @@ TRAP_REPO_TOKENS = (
     "bx1-dev",
     "relayhop",
     "claudeearnself",
+    "bountyscout",
     "bot-trap",
     "agent-trap",
     "prompt-injection",
@@ -261,6 +262,7 @@ NOISE_TITLE_PATTERNS = (
     "ops digest",
     "daily report",
     "bounty radar",
+    "bounty alert",
     "[bounty claim]",
     "digest —",
 )

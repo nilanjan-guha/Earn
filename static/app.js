@@ -274,12 +274,18 @@ function render() {
             const prAllowed = Boolean(ag.repo_cloned && hasRealPatch && ag.syntax_ok && score >= 70 && !restricted);
             const prUrl = safeUrl(ag.pr_compare_url);
             const alreadySubmitted = prUrl && prUrl.includes("/pull/");
+            let blockReason = "Low Score";
+            if (!hasRealPatch) blockReason = "No Patch";
+            else if (!ag.syntax_ok) blockReason = "Syntax/Sec";
+            else if (restricted) blockReason = acc.replace("_", " ");
+            else if (String(ag.review_notes || "").includes("Critic check failed")) blockReason = "Critic Offline";
+            else if (score < 70) blockReason = `Critic ${score}/100`;
             const primaryBtn = alreadySubmitted
               ? `<a class="btn sm violet" href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">PR Opened ↗</a>`
               : prAllowed
               ? `<button type="button" class="btn sm emerald" data-open-submit="${esc(ag.id)}">Review &amp; Submit PR</button>`
               : ag.repo_cloned
-              ? `<button type="button" class="btn sm" disabled title="Requires real solution.patch, syntax OK, Critic >= 70, no NO-AI policy">Blocked (No Valid Patch)</button>`
+              ? `<button type="button" class="btn sm" disabled title="${esc(ag.review_notes || blockReason)}">Blocked (${esc(blockReason)})</button>`
               : `<button type="button" class="btn sm primary" data-copy-claim="${esc(ag.id)}">Copy Claim</button>`;
 
             actionsHtml = `
