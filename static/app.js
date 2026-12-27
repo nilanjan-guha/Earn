@@ -430,14 +430,16 @@ function render() {
           const stepsList = Array.isArray(b.manual_steps) ? b.manual_steps : [];
           const stepsOpen = openSteps.has(b.id);
           const isManualClaim = !ag?.repo_cloned || ["HUMAN_ONLY", "NO_AI_POLICY"].includes(acc);
+          const isFakeOrMirror = String(b.legit_status || "").toUpperCase() === "FAKE_OR_MIRROR";
+          const isBadFlagged = ["FAKE_OR_MIRROR", "CROWDED"].includes(String(b.legit_status || "").toUpperCase());
           const stepsHtml = stepsOpen && stepsList.length
             ? `<div class="steps-drawer">
                 <div class="steps-head">
-                  <span>${isManualClaim ? "Auto-claim not possible — Exact Manual Steps:" : "How to Submit &amp; Claim:"}</span>
-                  <span class="pill ${isManualClaim ? "amber" : "green"}">${isManualClaim ? "MANUAL CLAIM" : "1-CLICK PR"}</span>
+                  <span>${isFakeOrMirror ? "Not a real bounty — Do Not Submit / Close PR:" : isBadFlagged ? "Crowded issue — low win chance:" : isManualClaim ? "Auto-claim not possible — Exact Manual Steps:" : "How to Submit &amp; Claim:"}</span>
+                  <span class="pill ${isFakeOrMirror ? "rose" : isBadFlagged ? "amber" : isManualClaim ? "amber" : "green"}">${isFakeOrMirror ? "SKIP / CLOSE" : isBadFlagged ? "CROWDED" : isManualClaim ? "MANUAL CLAIM" : "1-CLICK PR"}</span>
                 </div>
                 <ol>${stepsList.map((st) => `<li>${esc(st)}</li>`).join("")}</ol>
-                <div class="claim-safety-note">${esc(claimSafetyNote(b, claimAddr))}</div>
+                ${isFakeOrMirror ? "" : `<div class="claim-safety-note">${esc(claimSafetyNote(b, claimAddr))}</div>`}
               </div>`
             : "";
 
@@ -451,6 +453,9 @@ function render() {
             const prAllowed = Boolean(ag.repo_cloned && hasRealPatch && ag.syntax_ok && score >= 70 && !restricted);
             const prUrl = safeUrl(ag.pr_compare_url);
             const alreadySubmitted = prUrl && prUrl.includes("/pull/");
+            const isSubmitting = submittingAgents.has(ag.id);
+            const errText = submitErrors.get(ag.id) || "";
+            const canCloseBadPr = alreadySubmitted && String(b.legit_status || "").toUpperCase() === "FAKE_OR_MIRROR";
             let blockReason = "Low Score";
             if (!hasRealPatch) blockReason = "No Patch";
             else if (!ag.syntax_ok) blockReason = "Syntax/Sec";
@@ -459,7 +464,7 @@ function render() {
             else if (score < 70) blockReason = `Critic ${score}/100`;
 
             const primaryBtn = alreadySubmitted
-              ? `<a class="btn sm violet" href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">PR Opened ↗</a>`
+              ? `<a class="btn sm violet" href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">PR Opened ↗</a>${canCloseBadPr ? `<button type="button" class="btn sm rose" data-close-pr="${esc(ag.id)}" ${isSubmitting ? "disabled" : ""}>${isSubmitting ? "Closing..." : "Close PR &amp; Remove"}</button>` : ""}`
               : prAllowed
               ? `<button type="button" class="btn sm emerald" data-open-submit="${esc(ag.id)}">Review &amp; Submit PR</button>`
               : ag.repo_cloned
@@ -481,20 +486,20 @@ function render() {
                 </div>
               </div>
             `;
-            const errText = submitErrors.get(ag.id) || "";
-            const isSubmitting = submittingAgents.has(ag.id);
             confirmBoxHtml = isConfirmOpen
               ? `
                 <div class="confirm-strip">
-                  <span>Submit verified PR to <strong>${esc(b.company || "repo")}</strong> from your GitHub account?</span>
+                  <span>Auto-checks if legit, then submits PR to <strong>${esc(b.company || "repo")}</strong> (cancels if fake/crowded):</span>
                   <div class="action-group">
-                    <button type="button" class="btn sm emerald" data-confirm-submit="${esc(ag.id)}" ${isSubmitting ? "disabled" : ""}>${isSubmitting ? "Submitting PR..." : "Confirm &amp; Submit PR"}</button>
+                    <button type="button" class="btn sm emerald" data-confirm-submit="${esc(ag.id)}" ${isSubmitting ? "disabled" : ""}>${isSubmitting ? "Checking &amp; Submitting..." : "Confirm &amp; Submit PR"}</button>
                     <button type="button" class="btn sm" data-oneclick-pr="${esc(ag.id)}" ${isSubmitting ? "disabled" : ""}>Open on GitHub</button>
                     <button type="button" class="btn sm" data-cancel-submit="${esc(ag.id)}" ${isSubmitting ? "disabled" : ""}>Cancel</button>
                   </div>
                 </div>
                 ${errText ? `<div class="warn-line">${esc(errText)}</div>` : ""}
               `
+              : errText
+              ? `<div class="warn-line">${esc(errText)}</div>`
               : "";
             patchBoxHtml = `<pre id="patch-box-${esc(ag.id)}" class="inline-patch ${isOpen ? "" : "hidden"}">Loading...</pre>`;
           } else if (b.status === "working") {
@@ -655,7 +660,30 @@ function render() {
         await refresh();
       } catch (err) {
         submitErrors.set(agId, `PR error: ${err.message}`);
-        toast(`Blocked: ${err.message}`, 6000);
+        toast(`Cancelled: ${err.message}`, 7000);
+        await refresh();
+      } finally {
+        submittingAgents.delete(agId);
+        render();
+      }
+    });
+  });
+
+  feed.querySelectorAll("[data-close-pr]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const agId = btn.dataset.closePr || "";
+      submittingAgents.add(agId);
+      submitErrors.delete(agId);
+      render();
+      try {
+        const res = await api(`/api/agents/${encodeURIComponent(agId)}/close-pr`, { method: "POST" });
+        openPatches.delete(agId);
+        confirmSubmitOpen.delete(agId);
+        toast(res.already_closed ? "PR was already closed — card removed." : "PR closed on GitHub & removed!", 5500);
+        await refresh();
+      } catch (err) {
+        submitErrors.set(agId, `Close PR error: ${err.message}`);
+        toast(`Error: ${err.message}`, 6000);
       } finally {
         submittingAgents.delete(agId);
         render();
@@ -679,7 +707,8 @@ function render() {
         await refresh();
       } catch (err) {
         submitErrors.set(agId, `PR error: ${err.message}`);
-        toast(`Blocked: ${err.message}`, 6000);
+        toast(`Cancelled: ${err.message}`, 7000);
+        await refresh();
       } finally {
         submittingAgents.delete(agId);
         render();

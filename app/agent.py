@@ -1891,9 +1891,74 @@ async def reaudit_critic_offline_agents(max_count: int = 2) -> int:
     return updated
 
 
+def _close_pr_sync(agent_id: str, comment: str = "Opened by mistake — closing.") -> dict[str, Any]:
+    """Close an accidentally submitted GitHub PR from the user's account and remove its card/workspace."""
+    agent = get_spawned_agent(agent_id)
+    if not agent:
+        raise ValueError("Agent not found")
+
+    pr_url = str(agent.get("pr_compare_url") or "").strip().rstrip("/")
+    if not re.fullmatch(r"https://github\.com/[a-zA-Z0-9._\-]+/[a-zA-Z0-9._\-]+/pull/\d+", pr_url):
+        raise RuntimeError("No submitted GitHub PR URL found for this agent.")
+
+    res = _run_utf8(["gh", "pr", "close", pr_url, "--comment", comment], timeout=30)
+    out = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+    out_low = out.lower()
+    already_closed = False
+    if res.returncode != 0:
+        if "merged" in out_low:
+            raise RuntimeError("PR is already merged on GitHub — cannot close.")
+        if "already closed" in out_low or "is closed" in out_low or "state: closed" in out_low:
+            already_closed = True
+        else:
+            raise RuntimeError(f"Could not close PR on GitHub: {out[:220]}")
+
+    bounty_id = agent.get("bounty_id")
+    if bounty_id:
+        update_job(
+            bounty_id,
+            {"status": "closed_upstream", "competition_note": "PR closed & removed from queue"},
+        )
+    remove_agent_workspace(agent_id, repo_only=False)
+    delete_spawned_agent_row(agent_id)
+    log_event(
+        f"Closed PR ({'already closed' if already_closed else 'closed now'}) and removed card: {pr_url}",
+        level="info",
+        source="github_pr",
+    )
+    return {"ok": True, "pr_url": pr_url, "already_closed": already_closed}
+
+
+async def _enforce_legit_gate_for_pr(agent_id: str) -> None:
+    """Auto-run live legitimacy verification before pushing a fork branch or opening an upstream PR."""
+    from app.legit_agent import verify_bounty_legitimacy
+
+    agent = get_spawned_agent(agent_id)
+    if not agent:
+        raise ValueError("Agent not found")
+    verdict = await verify_bounty_legitimacy(agent["bounty_id"])
+    status = str(verdict.get("legit_status") or "").upper()
+    reason = str(verdict.get("legit_reason") or "Failed legitimacy check")
+    if status in {"FAKE_OR_MIRROR", "CROWDED"}:
+        log_event(
+            f"Auto-cancelled PR for [{agent_id}]: {status} — {reason}",
+            level="warn",
+            source="github_pr",
+        )
+        raise RuntimeError(f"Auto-cancelled PR ({status}): {reason}")
+
+
 async def prepare_github_pr_branch(agent_id: str) -> dict[str, Any]:
+    await _enforce_legit_gate_for_pr(agent_id)
     return await asyncio.to_thread(_prepare_pr_branch_sync, agent_id)
 
 
 async def submit_github_pr(agent_id: str, confirm_reviewed: bool = False) -> dict[str, Any]:
+    if not confirm_reviewed:
+        raise RuntimeError("Explicit confirmation required inside the UI before creating an upstream PR.")
+    await _enforce_legit_gate_for_pr(agent_id)
     return await asyncio.to_thread(_submit_pr_direct_sync, agent_id, confirm_reviewed)
+
+
+async def close_github_pr(agent_id: str, comment: str = "Opened by mistake — closing.") -> dict[str, Any]:
+    return await asyncio.to_thread(_close_pr_sync, agent_id, comment)

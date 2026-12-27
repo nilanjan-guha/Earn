@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from app.agent import (
     build_upi_uri,
     cleanup_agent_workspaces,
+    close_github_pr,
     generate_invoice_html,
     generate_upi_qr_png,
     prepare_github_pr_branch,
@@ -722,6 +723,16 @@ async def prepare_pr_endpoint(agent_id: str):
 async def submit_pr_endpoint(agent_id: str, payload: SubmitPrRequest):
     try:
         return await submit_github_pr(agent_id, confirm_reviewed=payload.confirm_reviewed)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/agents/{agent_id}/close-pr")
+async def close_pr_endpoint(agent_id: str):
+    try:
+        return await close_github_pr(agent_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
