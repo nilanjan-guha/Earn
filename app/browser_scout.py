@@ -40,9 +40,15 @@ def is_obscura_available() -> bool:
 
 
 def _run_obscura_dump_links_sync(exe: Path, url: str, timeout_sec: int = 20) -> str:
-    """Run standard non-stealth `obscura fetch <url> --dump links` safely (no stealth/CAPTCHA bypass)."""
-    env = dict(os.environ)
-    env.setdefault("PYTHONIOENCODING", "utf-8")
+    """Run standard non-stealth `obscura fetch <url> --dump links` safely (stripped env, https only)."""
+    if not url.startswith("https://"):
+        return ""
+    safe_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "HOME"}
+    }
+    safe_env["PYTHONIOENCODING"] = "utf-8"
     res = subprocess.run(
         [str(exe), "fetch", url, "--dump", "links", "--wait", "3", "--timeout", str(max(8, timeout_sec - 4))],
         capture_output=True,
@@ -50,7 +56,7 @@ def _run_obscura_dump_links_sync(exe: Path, url: str, timeout_sec: int = 20) -> 
         encoding="utf-8",
         errors="replace",
         timeout=timeout_sec,
-        env=env,
+        env=safe_env,
         cwd=str(exe.parent),
     )
     if res.returncode != 0:

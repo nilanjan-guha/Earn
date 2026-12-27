@@ -319,10 +319,13 @@ def recover_stale_jobs_and_agents() -> tuple[int, int]:
 
 
 def log_event(message: str, level: str = "info", source: str = "agent") -> None:
+    from app.config import redact_secrets
+
+    safe_msg = redact_secrets(message)[:2000]
     with get_conn() as conn:
         conn.execute(
             "INSERT INTO agent_logs (level, source, message, created_at) VALUES (?, ?, ?, ?)",
-            (level, source, message, utc_now()),
+            (level, source, safe_msg, utc_now()),
         )
         conn.execute(
             "DELETE FROM agent_logs WHERE id NOT IN (SELECT id FROM agent_logs ORDER BY id DESC LIMIT 300)"

@@ -139,8 +139,8 @@ async def fetch_wallet_tracker(force: bool = False) -> dict[str, Any]:
     }
 
     async with httpx.AsyncClient(timeout=10.0, headers={"User-Agent": "EarnAutoTracker/4.0"}) as client:
-        # 1. Bitcoin Mainnet (Blockstream public read-only API)
-        if btc_addr:
+        # 1. Bitcoin Mainnet (Blockstream public read-only API, strictly validated address)
+        if btc_addr and re.fullmatch(r"(?:bc1|[13])[a-zA-HJ-NP-Z0-9]{25,62}", btc_addr):
             try:
                 r = await client.get(f"https://blockstream.info/api/address/{btc_addr}")
                 if r.status_code == 200:
@@ -160,7 +160,7 @@ async def fetch_wallet_tracker(force: bool = False) -> dict[str, Any]:
                 pass
 
         # 2. Ethereum, BSC & Polygon Public Read-Only RPCs
-        if evm_addr and evm_addr.startswith("0x") and len(evm_addr) == 42:
+        if evm_addr and re.fullmatch(r"0x[a-fA-F0-9]{40}", evm_addr):
             call_data = _encode_balance_of(evm_addr)
             for net_key, meta in TOKEN_CONTRACTS.items():
                 try:
@@ -187,8 +187,8 @@ async def fetch_wallet_tracker(force: bool = False) -> dict[str, Any]:
                 except Exception:
                     pass
 
-        # 3. Solana Mainnet (read-only SOL balance)
-        if sol_addr:
+        # 3. Solana Mainnet (read-only SOL balance, strictly validated address)
+        if sol_addr and re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{32,44}", sol_addr):
             try:
                 sr = await client.post(
                     "https://api.mainnet-beta.solana.com",
@@ -203,7 +203,7 @@ async def fetch_wallet_tracker(force: bool = False) -> dict[str, Any]:
                 pass
 
         # 4. TRON Mainnet via PublicNode (read-only TRX + TRC-20 USDT; avoids Trongrid SSL handshake issues)
-        if tron_addr:
+        if tron_addr and re.fullmatch(r"T[1-9A-HJ-NP-Za-km-z]{33}", tron_addr):
             try:
                 tr = await client.post(
                     "https://tron-rpc.publicnode.com/wallet/getaccount",

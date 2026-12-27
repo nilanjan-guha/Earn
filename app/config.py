@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from dotenv import dotenv_values, load_dotenv
 
@@ -86,6 +88,63 @@ def validate_upi_id(upi_id: str) -> tuple[bool, str]:
     if not UPI_REGEX.match(upi_id):
         return False, "UPI ID should look like name@bank (receive-only UPI handle, never a PIN or password)."
     return True, ""
+
+
+def is_safe_public_http_url(url: str, allow_loopback: bool = False) -> tuple[bool, str]:
+    """Validate URL scheme/host against SSRF (blocks metadata IPs, private LAN, embedded creds, non-http)."""
+    raw = (url or "").strip()
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return False, "Invalid URL format."
+    if parsed.scheme not in {"http", "https"}:
+        return False, "URL must use http:// or https://."
+    if parsed.username or parsed.password:
+        return False, "URL must not contain embedded credentials."
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False, "URL is missing a hostname."
+    if host in {"metadata.google.internal", "metadata.goog"}:
+        return False, "Blocked cloud metadata hostname."
+    is_loopback_name = host in {"localhost", "127.0.0.1", "::1"}
+    if is_loopback_name:
+        return (True, "") if allow_loopback else (False, "Blocked loopback URL (SSRF protection).")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_loopback and allow_loopback:
+            return True, ""
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            return False, "Blocked private/internal IP address (SSRF protection)."
+    except ValueError:
+        pass
+    if not allow_loopback and parsed.scheme != "https":
+        return False, "Public external URLs must use https://."
+    return True, ""
+
+
+_REDACT_PATTERNS = re.compile(
+    r"(?:sk-or-v1-[A-Za-z0-9_\-]{12,}|ak_[A-Za-z0-9_\-]{12,}|cfut_[A-Za-z0-9_\-]{12,}"
+    r"|sk_[A-Za-z0-9_\-]{16,}|AQ\.Ab8[A-Za-z0-9_\-]{16,}|AIza[0-9A-Za-z_\-]{20,}"
+    r"|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|freellmapi-[A-Za-z0-9]{16,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----)"
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Mask known API key patterns and live .env secret values before logging or returning errors."""
+    if not text:
+        return ""
+    out = _REDACT_PATTERNS.sub("[REDACTED]", str(text))
+    env = reload_env()
+    for k in (
+        "ABLITERATION_API_KEY", "GEMINI_API_KEY", "GEMINI_API_KEY_BACKUP", "OPENROUTER_API_KEY",
+        "CLOUDFLARE_API_TOKEN", "FREELLMAPI_API_KEY", "DEVTO_API_KEY", "HEXBRAIN_API_KEY",
+        "MUAPI_API_KEY", "TELEGRAM_API_HASH", "GITHUB_TOKEN", "GH_TOKEN",
+    ):
+        val = (env.get(k) or os.getenv(k) or "").strip()
+        if val and len(val) >= 12 and val in out:
+            out = out.replace(val, "[REDACTED]")
+    return out
 
 
 def get_runtime_config() -> dict[str, Any]:
@@ -216,6 +275,14 @@ def update_env_values(updates: dict[str, str]) -> dict[str, Any]:
             ok, err = validate_upi_id(clean_val)
             if not ok:
                 raise ValueError(err)
+        elif key in {"ABLITERATION_API_URL", "ABLITERATION_BASE_URL", "HEXBRAIN_API_URL", "HEXBRAIN_MCP_URL"} and clean_val:
+            ok, err = is_safe_public_http_url(clean_val, allow_loopback=False)
+            if not ok:
+                raise ValueError(f"{key}: {err}")
+        elif key == "FREELLMAPI_URL" and clean_val:
+            ok, err = is_safe_public_http_url(clean_val, allow_loopback=True)
+            if not ok:
+                raise ValueError(f"{key}: {err}")
         filtered[key] = clean_val
 
     existing_lines: list[str] = []

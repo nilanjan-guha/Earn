@@ -47,7 +47,43 @@ from app.db import (
 JSON_BLOCK_RE = re.compile(r"\{[\s\S]*\}")
 FILE_BLOCK_RE = re.compile(r"===FILE:\s*([^\r\n=]+?)\s*===\r?\n([\s\S]*?)===END_FILE===", re.MULTILINE)
 GH_ISSUE_RE = re.compile(r"https?://github\.com/([a-zA-Z0-9._\-]+)/([a-zA-Z0-9._\-]+)/issues/(\d+)")
+GH_REPO_SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._\-]*/[a-zA-Z0-9][a-zA-Z0-9._\-]*$")
 SKIP_DIRS = {".git", "node_modules", "dist", "build", "__pycache__", ".venv", "venv", "target", ".next", "vendor"}
+SENSITIVE_FILE_RE = re.compile(
+    r"(?:^\.env(?:\.|$)|\.(?:pem|key|pfx|p12|crt|keystore|jks)$|^id_(?:rsa|ed25519|ecdsa)|credentials\.json|secrets?\.(?:json|ya?ml|toml))",
+    re.IGNORECASE,
+)
+_NO_HOOKS_DIR = "NUL" if os.name == "nt" else "/dev/null"
+SAFE_GIT_FLAGS = [
+    "-c", f"core.hooksPath={_NO_HOOKS_DIR}",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.symlinks=false",
+    "-c", "protocol.file.allow=never",
+    "-c", "protocol.ext.allow=never",
+    "-c", "submodule.recurse=false",
+]
+
+
+def _minimal_safe_env() -> dict[str, str]:
+    """Minimal child env stripping all .env API keys/tokens (used for node --check and isolated unit tests)."""
+    keep = {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "HOME"}
+    env = {k: v for k, v in os.environ.items() if k.upper() in keep}
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
+def _git_safe(
+    git_args: list[str],
+    repo_dir: Path | None = None,
+    timeout: int = 20,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run git with hooks, fsmonitor, symlinks, ext/file protocols, and recursive submodules disabled."""
+    cmd = ["git", *SAFE_GIT_FLAGS]
+    if repo_dir is not None:
+        cmd.extend(["-C", str(repo_dir)])
+    cmd.extend(git_args)
+    return _run_utf8(cmd, timeout=timeout, env=env)
 TEXT_EXTS = {
     ".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".kt", ".c", ".cpp", ".h", ".cs",
     ".rb", ".php", ".swift", ".sol", ".html", ".css", ".scss", ".json", ".yaml", ".yml", ".toml",
@@ -322,6 +358,7 @@ STUB_LINE_RE = re.compile(
 )
 SECRET_PATTERN_RE = re.compile(
     r"(?:sk-or-v1-[A-Za-z0-9_\-]{16,}|ak_[A-Za-z0-9_\-]{18,}|cfut_[A-Za-z0-9_\-]{18,}"
+    r"|sk_[A-Za-z0-9_\-]{20,}|AQ\.Ab8[A-Za-z0-9_\-]{20,}|freellmapi-[A-Za-z0-9]{16,}"
     r"|AIza[0-9A-Za-z_\-]{30,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
 )
@@ -359,6 +396,11 @@ def scan_content_for_security_issues(text: str, cfg: dict[str, Any] | None = Non
         if val and len(val) >= 10 and val in text:
             issues.append(f"Leaked .env value ({k}) detected in code/patch")
             break
+    for env_k in ("GITHUB_TOKEN", "GH_TOKEN"):
+        env_v = os.getenv(env_k, "").strip()
+        if env_v and len(env_v) >= 12 and env_v in text:
+            issues.append(f"Leaked environment token ({env_k}) detected in code/patch")
+            break
     return issues
 
 
@@ -392,7 +434,7 @@ def _verify_generated_files_sync(
         elif ext in {".js", ".mjs", ".cjs"}:
             checked += 1
             try:
-                r = _run_utf8(["node", "--check", str(fp)], timeout=8)
+                r = _run_utf8(["node", "--check", str(fp)], timeout=8, env=_minimal_safe_env())
                 if r.returncode != 0:
                     err_txt = (r.stderr or r.stdout or "syntax error")[:180]
                     errors.append(f"{rel}: JS syntax error -> {err_txt}")
@@ -435,7 +477,7 @@ def _verify_generated_files_sync(
         # Pre-flight truncation & AST interface check against original HEAD file in cloned repo
         if repo_dir and repo_dir.is_dir() and ext in {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".css", ".html"}:
             try:
-                orig_res = _run_utf8(["git", "-C", str(repo_dir), "show", f"HEAD:{rel}"], timeout=8)
+                orig_res = _git_safe(["show", f"HEAD:{rel}"], repo_dir=repo_dir, timeout=8)
                 if orig_res.returncode == 0 and orig_res.stdout:
                     orig_lines = len(orig_res.stdout.splitlines())
                     new_lines = len(src.splitlines())
@@ -457,7 +499,7 @@ def _verify_generated_files_sync(
         # Safe isolated execution for self-contained pure-stdlib Python unit test files
         if ext == ".py" and Path(rel).name.startswith("test_") and _is_safe_stdlib_py_test(src):
             try:
-                tr = _run_utf8(["python", "-I", "-B", "-m", "unittest", str(fp)], timeout=8, env={"PYTHONIOENCODING": "utf-8"})
+                tr = _run_utf8(["python", "-I", "-B", "-m", "unittest", str(fp)], timeout=8, env=_minimal_safe_env())
                 if tr.returncode != 0:
                     err_tail = ((tr.stderr or tr.stdout or "").strip())[-220:]
                     errors.append(f"{rel}: Self-test FAILED -> {err_tail}")
@@ -472,20 +514,23 @@ def _verify_generated_files_sync(
 def _clone_and_collect_repo_context_sync(
     owner: str, repo: str, bounty_title: str, bounty_desc: str, repo_dir: Path
 ) -> dict[str, Any]:
-    clone_url = f"https://github.com/{owner}/{repo}.git"
+    repo_slug = f"{owner}/{repo}"
+    if not GH_REPO_SLUG_RE.fullmatch(repo_slug):
+        return {"cloned": False, "error": "Invalid GitHub owner/repo slug"}
+    clone_url = f"https://github.com/{repo_slug}.git"
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
-    res = _run_utf8(
-        ["git", "clone", "--depth", "1", "--single-branch", clone_url, str(repo_dir)],
+    res = _git_safe(
+        ["clone", "--depth", "1", "--single-branch", "--no-tags", "--", clone_url, str(repo_dir)],
         timeout=45,
         env=env,
     )
     if res.returncode != 0:
         return {"cloned": False, "error": ((res.stderr or res.stdout or "git clone failed").strip())[:220]}
 
-    branch = (_run_utf8(["git", "-C", str(repo_dir), "rev-parse", "--abbrev-ref", "HEAD"], timeout=10).stdout or "").strip() or "main"
+    branch = (_git_safe(["rev-parse", "--abbrev-ref", "HEAD"], repo_dir=repo_dir, timeout=10).stdout or "").strip() or "main"
 
-    recent_commits = (_run_utf8(["git", "-C", str(repo_dir), "log", "-n", "5", "--oneline"], timeout=10).stdout or "").strip()
+    recent_commits = (_git_safe(["log", "-n", "5", "--oneline"], repo_dir=repo_dir, timeout=10).stdout or "").strip()
 
     # Extract exact backticked identifiers, file paths, and error symbols from the full issue
     issue_blob = f"{bounty_title}\n{bounty_desc[:3500]}"
@@ -504,12 +549,20 @@ def _clone_and_collect_repo_context_sync(
         if w.lower() not in {"this", "that", "with", "from", "have", "will", "should", "bounty", "issue", "https", "true", "false"}
     }
 
+    repo_root = repo_dir.resolve()
     all_rel_paths: list[str] = []
     scored_files: list[tuple[int, Path, str, str]] = []
-    for root, dirs, files in os.walk(repo_dir):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+    for root, dirs, files in os.walk(repo_dir, followlinks=False):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not (Path(root) / d).is_symlink()]
         for fname in files:
             fp = Path(root) / fname
+            if fp.is_symlink() or SENSITIVE_FILE_RE.search(fname):
+                continue
+            try:
+                if not fp.resolve().is_relative_to(repo_root):
+                    continue
+            except OSError:
+                continue
             rel = fp.relative_to(repo_dir).as_posix()
             all_rel_paths.append(rel)
             if fp.suffix.lower() not in TEXT_EXTS:
@@ -611,11 +664,11 @@ def _extract_pr_checklist_sync(repo_dir: Path) -> tuple[str, str]:
 
 def _generate_git_diff_sync(repo_dir: Path) -> tuple[str, str, str]:
     """Return (git_status_short, diff_stat_summary, unified_diff)."""
-    status = (_run_utf8(["git", "-C", str(repo_dir), "status", "--short"], timeout=15).stdout or "").strip()
-    _run_utf8(["git", "-C", str(repo_dir), "add", "-N", "."], timeout=15)
-    diff_stat = (_run_utf8(["git", "-C", str(repo_dir), "diff", "--stat"], timeout=15).stdout or "").strip()
-    diff = _run_utf8(["git", "-C", str(repo_dir), "diff"], timeout=25).stdout or ""
-    numstat = (_run_utf8(["git", "-C", str(repo_dir), "diff", "--numstat"], timeout=15).stdout or "").strip()
+    status = (_git_safe(["status", "--short"], repo_dir=repo_dir, timeout=15).stdout or "").strip()
+    _git_safe(["add", "-N", "."], repo_dir=repo_dir, timeout=15)
+    diff_stat = (_git_safe(["diff", "--stat"], repo_dir=repo_dir, timeout=15).stdout or "").strip()
+    diff = _git_safe(["diff"], repo_dir=repo_dir, timeout=25).stdout or ""
+    numstat = (_git_safe(["diff", "--numstat"], repo_dir=repo_dir, timeout=15).stdout or "").strip()
     added, deleted, touched = 0, 0, 0
     for line in numstat.splitlines():
         parts = line.split("\t")
@@ -716,8 +769,8 @@ def _reset_repo_working_tree_sync(repo_dir: Path) -> None:
     """Reset cloned repo back to clean HEAD so a broken round never contaminates the next round."""
     if not (repo_dir / ".git").exists():
         return
-    _run_utf8(["git", "-C", str(repo_dir), "checkout", "--", "."], timeout=15)
-    _run_utf8(["git", "-C", str(repo_dir), "clean", "-fd"], timeout=15)
+    _git_safe(["checkout", "--", "."], repo_dir=repo_dir, timeout=15)
+    _git_safe(["clean", "-fd"], repo_dir=repo_dir, timeout=15)
 
 
 def _apply_file_blocks(
@@ -738,10 +791,14 @@ def _apply_file_blocks(
     # 1. Surgical SEARCH/REPLACE edits inside existing repo files (prevents truncating large files!)
     for raw_rel, old_block, new_block in REPLACE_BLOCK_RE.findall(raw_output):
         rel = _sanitize_rel_path(raw_rel)
-        if not rel:
+        if not rel or SENSITIVE_FILE_RE.search(rel.name):
             continue
         target_src = ""
-        base_fp = (repo_dir / rel).resolve() if (repo_cloned and repo_dir.is_dir()) else (solution_dir / rel).resolve()
+        raw_base = (repo_dir / rel) if (repo_cloned and repo_dir.is_dir()) else (solution_dir / rel)
+        if raw_base.is_symlink():
+            guard_errors.append(f"SECURITY BLOCK: Refused symlink target {rel.as_posix()}")
+            continue
+        base_fp = raw_base.resolve()
         sol_fp = (solution_dir / rel).resolve()
         if repo_cloned and base_fp.is_relative_to(repo_dir.resolve()) and base_fp.is_file():
             target_src = base_fp.read_text(encoding="utf-8", errors="ignore")
@@ -767,10 +824,13 @@ def _apply_file_blocks(
     # 2. Full file blocks (for new files or small complete replacements, WITH shrink/truncation guard!)
     for raw_rel, content in FILE_BLOCK_RE.findall(raw_output):
         rel = _sanitize_rel_path(raw_rel)
-        if not rel:
+        if not rel or SENSITIVE_FILE_RE.search(rel.name):
             continue
         body = content.strip() + "\n"
         if repo_cloned and repo_dir.is_dir():
+            if (repo_dir / rel).is_symlink():
+                guard_errors.append(f"SECURITY BLOCK: Refused symlink target {rel.as_posix()}")
+                continue
             repo_target = (repo_dir / rel).resolve()
             if repo_target.is_relative_to(repo_dir.resolve()) and repo_target.is_file():
                 orig_lines = repo_target.read_text(encoding="utf-8", errors="ignore").splitlines()
@@ -1430,7 +1490,7 @@ async def spawn_specialist_agent_for_bounty(
                 await asyncio.to_thread(_reset_repo_working_tree_sync, repo_dir)
                 tmp_patch = agent_dir / "_best_apply.patch"
                 tmp_patch.write_text(patch_txt, encoding="utf-8")
-                await asyncio.to_thread(_run_utf8, ["git", "-C", str(repo_dir), "apply", "--whitespace=nowarn", str(tmp_patch)], 20)
+                await asyncio.to_thread(_git_safe, ["apply", "--whitespace=nowarn", "--", str(tmp_patch)], repo_dir, 20)
                 tmp_patch.unlink(missing_ok=True)
             elif is_content_task:
                 best_post = _strip_file_wrappers(last_solve_res.get("text") or "")
@@ -1610,12 +1670,16 @@ def _detect_primary_lang(file_tree: str) -> str:
 
 
 def _is_safe_stdlib_py_test(src: str) -> bool:
-    """Allow executing generated Python tests locally ONLY if imports are strictly pure safe stdlib (no fs/net/exec)."""
+    """Strict AST sandbox gate: allow pure safe stdlib tests only (blocks dunders, reflection, fs/net/exec)."""
     try:
         tree = ast.parse(src)
     except SyntaxError:
         return False
-    forbidden_calls = {"eval", "exec", "compile", "__import__", "open", "input", "system", "popen"}
+    forbidden_calls = {
+        "eval", "exec", "compile", "__import__", "open", "input", "system", "popen",
+        "globals", "locals", "vars", "getattr", "setattr", "delattr", "type", "object",
+        "breakpoint", "exit", "quit", "memoryview", "bytearray",
+    }
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -1625,6 +1689,10 @@ def _is_safe_stdlib_py_test(src: str) -> bool:
         elif isinstance(node, ast.ImportFrom):
             if node.module and node.module.split(".")[0] not in SAFE_TEST_STDLIB:
                 return False
+        elif isinstance(node, ast.Attribute) and node.attr.startswith("__"):
+            return False
+        elif isinstance(node, ast.Name) and node.id in forbidden_calls:
+            return False
         elif isinstance(node, ast.Call):
             fn = node.func
             if isinstance(fn, ast.Name) and fn.id in forbidden_calls:
@@ -1885,8 +1953,8 @@ def _prepare_pr_branch_sync(agent_id: str) -> dict[str, Any]:
 
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     repo_slug = (spec.get("repo_slug") or "").strip()
-    if not repo_slug or "/" not in repo_slug:
-        raise RuntimeError("Missing GitHub repo slug in agent_spec.json.")
+    if not GH_REPO_SLUG_RE.fullmatch(repo_slug):
+        raise RuntimeError("Missing or invalid GitHub repo slug in agent_spec.json.")
 
     trap_reason = detect_trap_or_injection(repo_slug, bounty.get("title", ""), bounty.get("description", ""))
     if trap_reason:
@@ -1912,30 +1980,30 @@ def _prepare_pr_branch_sync(agent_id: str) -> dict[str, Any]:
 
     fork_repo_name = _resolve_verified_fork_sync(gh_user, repo_slug)
 
-    _run_utf8(["git", "-C", str(repo_dir), "checkout", "-B", branch_name], timeout=15)
-    _run_utf8(["git", "-C", str(repo_dir), "add", "-A"], timeout=15)
-    staged_diff = _run_utf8(["git", "-C", str(repo_dir), "diff", "--cached"], timeout=20).stdout or ""
+    _git_safe(["checkout", "-B", branch_name], repo_dir=repo_dir, timeout=15)
+    _git_safe(["add", "-A"], repo_dir=repo_dir, timeout=15)
+    staged_diff = _git_safe(["diff", "--cached"], repo_dir=repo_dir, timeout=20).stdout or ""
     staged_hits = scan_content_for_security_issues(staged_diff)
     if staged_hits:
         raise RuntimeError("Security gate blocked commit/push: " + "; ".join(staged_hits))
 
-    git_status_txt = (_run_utf8(["git", "-C", str(repo_dir), "status", "--short"], timeout=10).stdout or "").strip()
+    git_status_txt = (_git_safe(["status", "--short"], repo_dir=repo_dir, timeout=10).stdout or "").strip()
     commit_msg, pr_body_str = _build_natural_pr_body(spec, bounty, agent, git_status_txt)
 
-    cm = _run_utf8(["git", "-C", str(repo_dir), "commit", "-m", commit_msg], timeout=15)
+    cm = _git_safe(["commit", "-m", commit_msg], repo_dir=repo_dir, timeout=15)
     cm_out = (cm.stdout or "") + (cm.stderr or "")
     if cm.returncode != 0 and "nothing to commit" not in cm_out.lower():
         raise RuntimeError(f"Git commit failed: {cm_out.strip()[:200]}")
 
     fork_url = f"https://github.com/{gh_user}/{fork_repo_name}.git"
-    _run_utf8(["git", "-C", str(repo_dir), "remote", "remove", "myfork"], timeout=10)
-    _run_utf8(["git", "-C", str(repo_dir), "remote", "add", "myfork", fork_url], timeout=10)
-    push = _run_utf8(["git", "-C", str(repo_dir), "push", "-u", "myfork", branch_name, "--force"], timeout=60)
+    _git_safe(["remote", "remove", "myfork"], repo_dir=repo_dir, timeout=10)
+    _git_safe(["remote", "add", "myfork", fork_url], repo_dir=repo_dir, timeout=10)
+    push = _git_safe(["push", "-u", "myfork", branch_name, "--force"], repo_dir=repo_dir, timeout=60)
     if push.returncode != 0:
         err_txt = ((push.stderr or push.stdout or "")).strip()
         if any(k in err_txt.lower() for k in ("did not receive expected object", "shallow", "index-pack failed")):
-            _run_utf8(["git", "-C", str(repo_dir), "fetch", "origin", "--unshallow"], timeout=90)
-            push = _run_utf8(["git", "-C", str(repo_dir), "push", "-u", "myfork", branch_name, "--force"], timeout=60)
+            _git_safe(["fetch", "origin", "--unshallow"], repo_dir=repo_dir, timeout=90)
+            push = _git_safe(["push", "-u", "myfork", branch_name, "--force"], repo_dir=repo_dir, timeout=60)
             err_txt = ((push.stderr or push.stdout or "")).strip()
         if push.returncode != 0:
             raise RuntimeError(f"Push to your fork failed: {err_txt[:220]}")
@@ -2063,7 +2131,7 @@ def _close_pr_sync(agent_id: str, comment: str = "Opened by mistake — closing.
     if not re.fullmatch(r"https://github\.com/[a-zA-Z0-9._\-]+/[a-zA-Z0-9._\-]+/pull/\d+", pr_url):
         raise RuntimeError("No submitted GitHub PR URL found for this agent.")
 
-    res = _run_utf8(["gh", "pr", "close", pr_url, "--comment", comment], timeout=30)
+    res = _run_utf8(["gh", "pr", "close", pr_url, f"--comment={comment.lstrip('-')}"], timeout=30)
     out = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
     out_low = out.lower()
     already_closed = False

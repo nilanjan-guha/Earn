@@ -807,9 +807,19 @@ async def _fetch_devpost_challenges(client: httpx.AsyncClient, skills: list[str]
 
 
 async def _fetch_custom_rss(client: httpx.AsyncClient, name: str, url: str, skills: list[str]) -> list[dict[str, Any]]:
-    resp = await client.get(url)
+    from app.config import is_safe_public_http_url
+
+    ok, err = is_safe_public_http_url(url, allow_loopback=False)
+    if not ok:
+        raise ValueError(f"Unsafe RSS feed URL blocked: {err}")
+    resp = await client.get(url, follow_redirects=False)
+    if resp.status_code in {301, 302, 303, 307, 308}:
+        raise ValueError("RSS feed redirect blocked (supply final HTTPS URL).")
     resp.raise_for_status()
-    root = ET.fromstring(resp.text)
+    raw_xml = resp.text[:2_000_000]
+    if "<!doctype" in raw_xml.lower() or "<!entity" in raw_xml.lower():
+        raise ValueError("Blocked XML containing DOCTYPE/ENTITY declaration.")
+    root = ET.fromstring(raw_xml)
     items = root.findall(".//item") or root.findall(".//{http://www.w3.org/2005/Atom}entry")
     out: list[dict[str, Any]] = []
     for item in items[:15]:

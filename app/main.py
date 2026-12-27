@@ -26,7 +26,16 @@ from app.agent import (
     submit_github_pr,
 )
 from app.ai_router import check_providers_health, generate_ai_response, list_all_models
-from app.config import AGENTS_DIR, BASE_DIR, get_public_config, get_runtime_config, update_env_values
+from app.config import (
+    AGENTS_DIR,
+    BASE_DIR,
+    DELIVERABLES_DIR,
+    get_public_config,
+    get_runtime_config,
+    is_safe_public_http_url,
+    redact_secrets,
+    update_env_values,
+)
 from app.db import (
     add_custom_feed,
     add_ledger_entry,
@@ -302,10 +311,16 @@ app = FastAPI(title="Earn Multi-Agent Bounty Factory", lifespan=lifespan)
 
 
 ALLOWED_LOCAL_ORIGINS = {"http://127.0.0.1:8000", "http://localhost:8000"}
+ALLOWED_LOCAL_HOSTS = {"127.0.0.1:8000", "localhost:8000", "127.0.0.1", "localhost", "testserver"}
+ALLOWED_JOB_STATUSES = {"discovered", "working", "ready_for_review", "submitted", "paid", "failed", "closed_upstream"}
+AGENT_ID_RE_STR = r"^agent_[a-zA-Z0-9]+$"
 
 
 @app.middleware("http")
 async def security_and_cache_middleware(request: Request, call_next):
+    host = (request.headers.get("host") or "").strip().lower()
+    if host and host not in ALLOWED_LOCAL_HOSTS:
+        return Response(content='{"detail":"Invalid Host header (DNS rebinding blocked)."}', status_code=403, media_type="application/json")
     origin = (request.headers.get("origin") or "").strip()
     if request.method in {"POST", "PUT", "PATCH", "DELETE"} and origin and origin not in ALLOWED_LOCAL_ORIGINS:
         return Response(content='{"detail":"Cross-origin local request blocked."}', status_code=403, media_type="application/json")
@@ -313,6 +328,12 @@ async def security_and_cache_middleware(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
+    is_invoice = request.url.path.endswith("/invoice")
+    style_src = "'self' 'unsafe-inline'" if is_invoice else "'self'"
+    response.headers["Content-Security-Policy"] = (
+        f"default-src 'self'; img-src 'self' data:; style-src {style_src}; "
+        "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    )
     if request.url.path == "/" or request.url.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-store, max-age=0"
     return response
@@ -662,9 +683,9 @@ async def spawn_agent_endpoint(bounty_id: str, payload: SpawnAgentRequest):
             manual_cost_inr=payload.manual_cost_inr,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail=redact_secrets(str(exc))) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise HTTPException(status_code=500, detail=redact_secrets(str(exc))[:260]) from exc
 
 
 @app.get("/api/agents")
@@ -672,25 +693,35 @@ async def get_agents():
     return {"agents": list_spawned_agents(limit=100)}
 
 
+def _require_valid_agent_id(agent_id: str) -> str:
+    import re as _re
+
+    if not _re.fullmatch(AGENT_ID_RE_STR, str(agent_id or "")):
+        raise HTTPException(status_code=404, detail="Agent not found")
+    return agent_id
+
+
 @app.get("/api/agents/{agent_id}/file", response_class=PlainTextResponse)
 async def read_agent_file(agent_id: str, path: str = Query(..., min_length=1)):
+    _require_valid_agent_id(agent_id)
     agent = get_spawned_agent(agent_id)
     if not agent:
         raise HTTPException(status_code=404, detail="Agent not found")
     base = (AGENTS_DIR / agent_id).resolve()
     target = (base / path).resolve()
-    if not target.is_relative_to(base) or not target.is_file():
+    if not target.is_relative_to(base) or not target.is_file() or target.is_symlink():
         raise HTTPException(status_code=404, detail="File not found")
     return PlainTextResponse(target.read_text(encoding="utf-8", errors="replace"))
 
 
 @app.get("/api/agents/{agent_id}/claim-message", response_class=PlainTextResponse)
 async def get_agent_claim_message(agent_id: str):
+    _require_valid_agent_id(agent_id)
     agent = get_spawned_agent(agent_id)
     if not agent:
         raise HTTPException(status_code=404, detail="Agent not found")
     claim_file = (AGENTS_DIR / agent_id / "PR_CLAIM_MESSAGE.md").resolve()
-    if not claim_file.is_relative_to(AGENTS_DIR.resolve()) or not claim_file.is_file():
+    if not claim_file.is_relative_to(AGENTS_DIR.resolve()) or not claim_file.is_file() or claim_file.is_symlink():
         raise HTTPException(status_code=404, detail="Claim message not ready")
     return PlainTextResponse(claim_file.read_text(encoding="utf-8", errors="replace"))
 
@@ -700,6 +731,7 @@ async def get_agent_solution_post(agent_id: str):
     """Return clean ready-to-post content (no ===FILE:/===END_FILE wrappers) for 1-click Copy Post."""
     import re as _re
 
+    _require_valid_agent_id(agent_id)
     agent = get_spawned_agent(agent_id)
     if not agent:
         raise HTTPException(status_code=404, detail="Agent not found")
@@ -710,7 +742,7 @@ async def get_agent_solution_post(agent_id: str):
     candidates.extend(sorted(p for p in sol_dir.rglob("*.md") if p not in candidates)[:3])
     for fp in candidates:
         resolved = fp.resolve()
-        if resolved.is_relative_to(sol_dir) and resolved.is_file():
+        if resolved.is_relative_to(sol_dir) and resolved.is_file() and not fp.is_symlink():
             raw = resolved.read_text(encoding="utf-8", errors="replace").strip()
             # Strip any stray wrapper markers from older runs
             cleaned = _re.sub(r"^===FILE:[^\r\n]*\r?\n?", "", raw)
@@ -722,11 +754,15 @@ async def get_agent_solution_post(agent_id: str):
 
 @app.get("/api/agents/{agent_id}/zip")
 async def download_agent_zip(agent_id: str):
+    _require_valid_agent_id(agent_id)
     agent = get_spawned_agent(agent_id)
     if not agent:
         raise HTTPException(status_code=404, detail="Agent not found")
-    zp = Path(agent.get("zip_path") or "")
-    if not zp.is_file():
+    raw_zp = str(agent.get("zip_path") or "").strip()
+    if not raw_zp:
+        raise HTTPException(status_code=404, detail="Solution bundle ZIP not ready yet")
+    zp = Path(raw_zp).resolve()
+    if not zp.is_relative_to(AGENTS_DIR.resolve()) or not zp.is_file():
         raise HTTPException(status_code=404, detail="Solution bundle ZIP not ready yet")
     return FileResponse(str(zp), media_type="application/zip", filename=f"{agent_id}_solution.zip")
 
@@ -828,6 +864,8 @@ async def verify_bounty_endpoint(bounty_id: str):
 
 @app.post("/api/bounties/{bounty_id}/status")
 async def change_bounty_status(bounty_id: str, payload: JobStatusUpdate):
+    if payload.status not in ALLOWED_JOB_STATUSES:
+        raise HTTPException(status_code=400, detail="Invalid bounty status value.")
     bounty = get_job(bounty_id)
     if not bounty:
         raise HTTPException(status_code=404, detail="Bounty not found")
@@ -853,11 +891,15 @@ async def view_invoice(bounty_id: str):
     bounty = get_job(bounty_id)
     if not bounty:
         raise HTTPException(status_code=404, detail="Bounty not found")
-    path_str = bounty.get("invoice_path") or ""
-    if not path_str or not Path(path_str).exists():
+    path_str = str(bounty.get("invoice_path") or "").strip()
+    deliv_root = DELIVERABLES_DIR.resolve()
+    inv_path: Path | None = None
+    if path_str:
+        cand = Path(path_str).resolve()
+        if cand.is_relative_to(deliv_root) and cand.is_file():
+            inv_path = cand
+    if inv_path is None:
         inv_path = generate_invoice_html(bounty, amount_inr=float(bounty.get("invoice_amount_inr") or 0))
-    else:
-        inv_path = Path(path_str)
     return HTMLResponse(inv_path.read_text(encoding="utf-8"))
 
 
@@ -895,8 +937,9 @@ async def create_ledger_entry(payload: LedgerAddRequest):
 
 @app.post("/api/feeds")
 async def create_feed(payload: CustomFeedRequest):
-    if not payload.url.startswith(("http://", "https://")):
-        raise HTTPException(status_code=400, detail="Feed URL must start with http:// or https://")
+    ok, err = is_safe_public_http_url(payload.url, allow_loopback=False)
+    if not ok:
+        raise HTTPException(status_code=400, detail=f"Feed URL blocked: {err}")
     return {"feed": add_custom_feed(payload.name, payload.url)}
 
 
