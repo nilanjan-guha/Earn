@@ -95,7 +95,7 @@ class OrchestratorState:
         self.auto_spawn_enabled: bool = True
         self.auto_prep_fork_enabled: bool = False  # Safe default OFF: only pushes to USER'S OWN fork when ON
         self.auto_spawned_count: int = 0
-        self.auto_spawn_session_cap: int = 6
+        self.auto_spawn_session_cap: int = 20
         self.scanning: bool = False
         self.solving_batch: bool = False
         self.solving_started_at: float = 0.0
@@ -174,6 +174,11 @@ async def _run_autopilot_solve_batch(max_count: int = 2) -> int:
             comp_low = str(b.get("competition_note") or "").lower()
             reason_low = str(b.get("legit_reason") or "").lower()
             if ("comment & wait" in reason_low or "waiting for activation" in comp_low) and "activated for you" not in comp_low:
+                return False
+            # Never auto-spawn on >200 MB monorepos or extra Crust slots (one active slot at a time; wait for activation!)
+            if "repo_too_large" in comp_low:
+                return False
+            if "solizardking/crust" in str(b.get("company") or "").lower() and "activated for you" not in comp_low:
                 return False
             if int(b.get("retry_count") or 0) >= 2:
                 return False
