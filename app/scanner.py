@@ -569,6 +569,16 @@ async def _fetch_github_bounties(client: httpx.AsyncClient, skills: list[str]) -
             if any(l.lower() in {"claimed", "paid", "completed", "won"} for l in labels):
                 continue
 
+            # Require a real bounty/reward signal (skips regular feature issues mentioning "$20 slice example" + "USDC")
+            head_sig = f"{title} {' '.join(labels)}".lower()
+            body_sig = body[:1200].lower()
+            has_bounty_sig = (
+                any(k in head_sig for k in ("bounty", "reward", "prize", "escrow", "grant", "paid", "stipend", "usdc", "usdt"))
+                or any(k in body_sig for k in ("algora.io", "opire.dev", "polar.sh", "issuehunt.io", "escrowed", "bounty of", "reward:", "will pay", "paid in usdc", "paid in usdt", "paid in sol", "paid in eth", "paid in btc"))
+            )
+            if not has_bounty_sig:
+                continue
+
             repo_url = item.get("repository_url", "")
             repo_name = "/".join(repo_url.rstrip("/").split("/")[-2:]) if repo_url else "GitHub Repo"
             trap_reason = detect_trap_or_injection(repo_name, title, body)

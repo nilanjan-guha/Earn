@@ -60,6 +60,7 @@ def _build_manual_steps(
     needs_comment_first: bool,
     no_public_wallet: bool,
     is_not_escrowed: bool,
+    has_pr_button: bool = True,
 ) -> list[str]:
     cur = (bounty.get("currency") or "USD").upper()
     net = bounty.get("network") or "exact network"
@@ -95,8 +96,10 @@ def _build_manual_steps(
         steps.append("FIRST comment your plan on GitHub (star/fork if asked) and WAIT for maintainer assignment before submitting a PR.")
     if acc in {"HUMAN_ONLY", "NO_AI_POLICY"}:
         steps.append(f"This repo is marked {acc.replace('_', ' ')} — do NOT auto-submit an AI PR. Write/review manually if allowed.")
-    else:
+    elif has_pr_button:
         steps.append("Click Review & Submit PR, carefully read the diff inside the card, then click Confirm & Submit PR.")
+    else:
+        steps.append("No auto-PR button (repo clone/patch not ready) — click ZIP to inspect files, or click Re-Solve/Check on GitHub.")
     if claim_url and no_public_wallet:
         steps.append(f"Do NOT post your wallet publicly. After merge, claim ONLY via: {claim_url}")
     elif claim_url:
@@ -116,6 +119,7 @@ def _classify_bounty_data(
     comments: int = 0,
     assignees: list[str] | None = None,
     open_prs: int = 0,
+    has_pr_button: bool = True,
 ) -> dict[str, Any]:
     cfg = get_runtime_config()
     title = str(bounty.get("title") or "")
@@ -141,8 +145,23 @@ def _classify_bounty_data(
         return {
             "legit_status": "FAKE_OR_MIRROR",
             "legit_reason": "Closed upstream on GitHub — no longer accepting submissions.",
-            "manual_steps": _build_manual_steps(bounty, "FAKE_OR_MIRROR", low, "", False, False, False),
+            "manual_steps": _build_manual_steps(bounty, "FAKE_OR_MIRROR", low, "", False, False, False, has_pr_button),
         }
+
+    # Catch regular GitHub feature/question issues that happen to mention "$20" + "USDC" with NO actual bounty!
+    if bounty.get("source") == "github_bounty":
+        tags_blob = " ".join(str(t) for t in (bounty.get("tags") or [])).lower()
+        check_blob = f"{title} {tags_blob} {(issue_body or bounty.get('description') or '')[:1400]}".lower()
+        real_bounty_words = (
+            "bounty", "reward", "prize", "escrow", "algora.io", "opire.dev", "polar.sh",
+            "issuehunt.io", "will pay", "paid in", "grant", "stipend", "compensation",
+        )
+        if not any(w in check_blob for w in real_bounty_words):
+            return {
+                "legit_status": "FAKE_OR_MIRROR",
+                "legit_reason": "Not a paid bounty — looks like a regular GitHub issue mentioning a dollar figure.",
+                "manual_steps": ["SKIP this card — no bounty/reward is offered on this GitHub issue."],
+            }
 
     foreign_wallets = _find_foreign_wallets(issue_body, cfg)
     if len(foreign_wallets) >= 2 and any(k in low for k in ("developer from", "payment details", "ltc:", "donation", "tip jar")):
@@ -200,14 +219,14 @@ def _classify_bounty_data(
         "legit_status": status,
         "legit_reason": " · ".join(reason_bits),
         "manual_steps": _build_manual_steps(
-            bounty, status, low, claim_url, needs_comment_first, no_public_wallet, is_not_escrowed
+            bounty, status, low, claim_url, needs_comment_first, no_public_wallet, is_not_escrowed, has_pr_button
         ),
     }
 
 
 async def verify_bounty_legitimacy(bounty_id_or_dict: str | dict[str, Any]) -> dict[str, Any]:
     """Run the Legitimacy Verifier Agent on one bounty (live GitHub check when applicable) & persist results."""
-    from app.db import get_job
+    from app.db import get_agents_for_bounty, get_job
 
     bounty = get_job(bounty_id_or_dict) if isinstance(bounty_id_or_dict, str) else bounty_id_or_dict
     if not bounty:
@@ -250,7 +269,16 @@ async def verify_bounty_legitimacy(bounty_id_or_dict: str | dict[str, Any]) -> d
         except Exception:
             pass
 
-    verdict = _classify_bounty_data(bounty, issue_body, state, comments, assignees, open_prs)
+    ags = get_agents_for_bounty(bid)
+    has_pr_button = any(
+        a.get("status") == "completed"
+        and a.get("repo_cloned")
+        and "solution.patch" in (a.get("files_created") or [])
+        and a.get("syntax_ok")
+        and int(a.get("review_score") or 0) >= 70
+        for a in ags
+    )
+    verdict = _classify_bounty_data(bounty, issue_body, state, comments, assignees, open_prs, has_pr_button=has_pr_button)
     updates: dict[str, Any] = {
         "legit_status": verdict["legit_status"],
         "legit_reason": verdict["legit_reason"],
