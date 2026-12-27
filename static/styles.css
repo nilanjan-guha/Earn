@@ -19,8 +19,13 @@
 
 * {
   box-sizing: border-box;
-  scrollbar-width: thin;
-  scrollbar-color: #2c436c #090f1d;
+}
+
+@supports (scrollbar-width: thin) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #2c436c #090f1d;
+  }
 }
 
 /* Custom WebKit Scrollbars */

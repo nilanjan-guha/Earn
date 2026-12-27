@@ -1017,7 +1017,7 @@ async def spawn_specialist_agent_for_bounty(
         return {"skipped": True, "reason": pre_trap, "bounty_id": bounty_id}
 
     # Pre-solve claimed/open-PR check BEFORE spawning workspace or spending AI tokens
-    prefetched_issue: tuple[str, int, list[str], int] | None = None
+    prefetched_issue: tuple[str, int, list[str], int, str] | None = None
     gh_match = GH_ISSUE_RE.match(bounty.get("url") or "")
     issue_number = ""
     if gh_match:
