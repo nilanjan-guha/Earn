@@ -1581,6 +1581,17 @@ def cleanup_agent_workspaces() -> dict[str, Any]:
     return {"removed_rows": removed_rows, "orphan_dirs": orphan_dirs, "freed_mb": freed_mb}
 
 
+def _extract_parent_slug(parent_obj: Any) -> str:
+    """Handle gh CLI parent JSON returning either nameWithOwner or {owner: {login}, name}."""
+    if not isinstance(parent_obj, dict):
+        return ""
+    if parent_obj.get("nameWithOwner"):
+        return str(parent_obj["nameWithOwner"]).lower()
+    owner_login = ((parent_obj.get("owner") or {}).get("login")) or ""
+    name = parent_obj.get("name") or ""
+    return f"{owner_login}/{name}".lower() if (owner_login and name) else ""
+
+
 def _check_fork_state_sync(gh_user: str, candidate_name: str, repo_slug: str) -> str:
     """Return 'match' if gh_user/candidate_name is a fork of repo_slug, 'conflict' if another repo exists, else 'missing'."""
     r = _run_utf8(
@@ -1593,7 +1604,7 @@ def _check_fork_state_sync(gh_user: str, candidate_name: str, repo_slug: str) ->
         info = json.loads(r.stdout or "{}")
     except Exception:
         return "conflict"
-    parent_slug = str(((info.get("parent") or {}).get("nameWithOwner")) or "").lower()
+    parent_slug = _extract_parent_slug(info.get("parent"))
     if info.get("isFork") is True and parent_slug == repo_slug.lower():
         return "match"
     return "conflict"
@@ -1611,7 +1622,7 @@ def _find_existing_fork_name_sync(gh_user: str, repo_slug: str) -> str:
     except Exception:
         return ""
     for it in items:
-        p = str(((it.get("parent") or {}).get("nameWithOwner")) or "").lower()
+        p = _extract_parent_slug(it.get("parent"))
         if p == repo_slug.lower() and it.get("name"):
             return str(it["name"])
     return ""

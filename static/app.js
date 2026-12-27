@@ -11,6 +11,8 @@ let pinLogTop = true;
 const openPatches = new Set();
 const openSteps = new Set();
 const confirmSubmitOpen = new Set();
+const submittingAgents = new Set();
+const submitErrors = new Map();
 
 function esc(str) {
   return String(str ?? "")
@@ -476,16 +478,19 @@ function render() {
                 </div>
               </div>
             `;
+            const errText = submitErrors.get(ag.id) || "";
+            const isSubmitting = submittingAgents.has(ag.id);
             confirmBoxHtml = isConfirmOpen
               ? `
                 <div class="confirm-strip">
                   <span>Submit verified PR to <strong>${esc(b.company || "repo")}</strong> from your GitHub account?</span>
                   <div class="action-group">
-                    <button type="button" class="btn sm emerald" data-confirm-submit="${esc(ag.id)}">Confirm &amp; Submit PR</button>
-                    <button type="button" class="btn sm" data-oneclick-pr="${esc(ag.id)}">Open on GitHub</button>
-                    <button type="button" class="btn sm" data-cancel-submit="${esc(ag.id)}">Cancel</button>
+                    <button type="button" class="btn sm emerald" data-confirm-submit="${esc(ag.id)}" ${isSubmitting ? "disabled" : ""}>${isSubmitting ? "Submitting PR..." : "Confirm &amp; Submit PR"}</button>
+                    <button type="button" class="btn sm" data-oneclick-pr="${esc(ag.id)}" ${isSubmitting ? "disabled" : ""}>Open on GitHub</button>
+                    <button type="button" class="btn sm" data-cancel-submit="${esc(ag.id)}" ${isSubmitting ? "disabled" : ""}>Cancel</button>
                   </div>
                 </div>
+                ${errText ? `<div class="warn-line">${esc(errText)}</div>` : ""}
               `
               : "";
             patchBoxHtml = `<pre id="patch-box-${esc(ag.id)}" class="inline-patch ${isOpen ? "" : "hidden"}">Loading...</pre>`;
@@ -632,8 +637,9 @@ function render() {
   feed.querySelectorAll("[data-confirm-submit]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const agId = btn.dataset.confirmSubmit || "";
-      btn.disabled = true;
-      btn.textContent = "Submitting PR...";
+      submittingAgents.add(agId);
+      submitErrors.delete(agId);
+      render();
       try {
         const res = await api(`/api/agents/${encodeURIComponent(agId)}/submit-pr`, {
           method: "POST",
@@ -641,12 +647,15 @@ function render() {
         });
         if (res.claim_message) await navigator.clipboard.writeText(res.claim_message).catch(() => {});
         confirmSubmitOpen.delete(agId);
-        toast("PR submitted directly! Claim message copied.", 5000);
+        submitErrors.delete(agId);
+        toast(`PR submitted! Claim message copied.`, 5500);
         await refresh();
       } catch (err) {
-        toast(`Blocked: ${err.message}`, 5500);
-        btn.disabled = false;
-        btn.textContent = "Confirm & Submit PR";
+        submitErrors.set(agId, `PR error: ${err.message}`);
+        toast(`Blocked: ${err.message}`, 6000);
+      } finally {
+        submittingAgents.delete(agId);
+        render();
       }
     });
   });
@@ -654,8 +663,9 @@ function render() {
   feed.querySelectorAll("[data-oneclick-pr]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const agId = btn.dataset.oneclickPr || "";
-      btn.disabled = true;
-      btn.textContent = "Preparing...";
+      submittingAgents.add(agId);
+      submitErrors.delete(agId);
+      render();
       try {
         const res = await api(`/api/agents/${encodeURIComponent(agId)}/prepare-pr`, { method: "POST" });
         if (res.claim_message) await navigator.clipboard.writeText(res.claim_message).catch(() => {});
@@ -665,9 +675,11 @@ function render() {
         toast("Branch pushed + claim copied. Click 'Create pull request' on GitHub.", 5000);
         await refresh();
       } catch (err) {
-        toast(`Blocked: ${err.message}`, 5500);
-        btn.disabled = false;
-        btn.textContent = "Open on GitHub";
+        submitErrors.set(agId, `PR error: ${err.message}`);
+        toast(`Blocked: ${err.message}`, 6000);
+      } finally {
+        submittingAgents.delete(agId);
+        render();
       }
     });
   });
