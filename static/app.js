@@ -256,7 +256,7 @@ function renderFailedAgents(agents, bounties, bountiesById) {
 
 function render() {
   if (!state) return;
-  const { config, scanner, counts, bounties, agents, ledger, logs, wallet_tracker, payment_alerts, best_model, model_leaderboard, strategy_memory, obscura_installed } = state;
+  const { config, scanner, counts, bounties, agents, ledger, logs, wallet_tracker, payment_alerts, best_model, model_leaderboard, strategy_memory, knowledge_base, knowledge_total_core, obscura_installed } = state;
 
   // Payment arrival banner
   const alertBanner = document.getElementById("payment-alert-banner");
@@ -806,6 +806,34 @@ function render() {
     ? `Active extra payout rails: ${extras.join(", ")}`
     : "No extra payout rails configured.";
 
+  const kbItems = Array.isArray(knowledge_base) ? knowledge_base : [];
+  const kbTotal = Number(knowledge_total_core || 12);
+  const kbStatus = document.getElementById("kb-status-line");
+  if (kbStatus) {
+    kbStatus.textContent = config.hexbrain_configured
+      ? `HexBrain Knowledge: ${kbItems.length}/${kbTotal} classes learned`
+      : "HexBrain not configured in .env";
+  }
+  const kbBox = document.getElementById("knowledge-box");
+  if (kbBox) {
+    kbBox.innerHTML = kbItems.length
+      ? kbItems
+          .map(
+            (k) => `
+          <div class="intel-card">
+            <div class="intel-title">
+              <span>${esc(k.topic)}</span>
+              <span class="pill violet">${esc(k.report_count)} reports</span>
+            </div>
+            <div class="intel-detail">${esc(k.summary)}</div>
+            ${k.lesson ? `<div class="lesson-line">${esc(k.lesson)}</div>` : ""}
+          </div>
+        `
+          )
+          .join("")
+      : `<div class="panel muted-text">Click <strong>Train Knowledge</strong> to sync defensive playbooks from HexBrain (15,316 reports).</div>`;
+  }
+
   const memBox = document.getElementById("memory-box");
   if (memBox) {
     const mem = strategy_memory || [];
@@ -940,6 +968,22 @@ document.getElementById("btn-sync-tracker")?.addEventListener("click", async (e)
   } finally {
     btn.disabled = false;
     btn.textContent = "Sync";
+  }
+});
+
+document.getElementById("btn-train-kb")?.addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  btn.textContent = "Training...";
+  try {
+    const res = await api("/api/hexbrain/train?limit=4", { method: "POST" });
+    toast(`Learned ${res.synced} playbook(s) (${res.total_learned} total cached)!`, 4500);
+    await refresh();
+  } catch (err) {
+    toast(`Train error: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Train Knowledge";
   }
 });
 

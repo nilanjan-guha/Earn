@@ -39,6 +39,7 @@ from app.db import (
     init_db,
     list_custom_feeds,
     list_jobs,
+    list_knowledge_entries,
     list_logs,
     list_payment_alerts,
     list_spawned_agents,
@@ -64,12 +65,14 @@ from app.scanner import (
     run_bounty_scan,
 )
 from app.hexbrain import (
+    LEARNING_TOPICS,
     find_cves,
     get_program_history,
     get_testing_playbook,
     get_vulnerability_classes,
     is_hexbrain_configured,
     search_disclosed_reports,
+    sync_hexbrain_knowledge,
 )
 from app.legit_agent import verify_batch_legitimacy, verify_bounty_legitimacy
 from app.tracker import fetch_wallet_tracker, get_cached_wallet_tracker, sync_upstream_bounty_statuses
@@ -237,6 +240,7 @@ async def _trigger_bounty_scan(sources: list[str] | None = None) -> dict[str, An
         _backfill_bounty_currencies()
         cleanup_agent_workspaces()
         await verify_batch_legitimacy(max_checks=10)
+        await sync_hexbrain_knowledge(limit=2)
         await reaudit_critic_offline_agents(max_count=2)
         await sync_upstream_bounty_statuses(max_checks=10)
         await fetch_wallet_tracker(force=False)
@@ -482,6 +486,8 @@ async def get_state(status: str = "all", source: str = "all"):
         "best_model": leaderboard[0] if leaderboard else None,
         "model_leaderboard": leaderboard,
         "strategy_memory": list_strategy_memory(12),
+        "knowledge_base": list_knowledge_entries(24),
+        "knowledge_total_core": len(LEARNING_TOPICS),
         "ledger": get_ledger_summary(cfg["manual_budget_cap_inr"]),
         "custom_feeds": list_custom_feeds(),
         "logs": list_logs(80),
@@ -560,6 +566,14 @@ async def hexbrain_reports(
 async def hexbrain_cves(tech: str = Query(..., min_length=2, max_length=120)):
     try:
         return await find_cves(tech)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/hexbrain/train")
+async def hexbrain_train(limit: int = Query(default=4, ge=1, le=12)):
+    try:
+        return await sync_hexbrain_knowledge(limit=limit)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

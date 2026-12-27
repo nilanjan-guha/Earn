@@ -164,6 +164,16 @@ def init_db() -> None:
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (archetype, repo_lang)
             );
+
+            CREATE TABLE IF NOT EXISTS knowledge_base (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                topic TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                lesson TEXT DEFAULT '',
+                report_count INTEGER DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
             """
         )
 
@@ -852,3 +862,47 @@ def mark_payment_alerts_seen() -> int:
     with get_conn() as conn:
         cur = conn.execute("UPDATE payment_alerts SET seen = 1 WHERE seen = 0")
         return cur.rowcount or 0
+
+
+def upsert_knowledge_entry(
+    entry_id: str,
+    source: str,
+    topic: str,
+    summary: str,
+    lesson: str = "",
+    report_count: int = 0,
+) -> None:
+    now = utc_now()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO knowledge_base (id, source, topic, summary, lesson, report_count, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                summary = excluded.summary,
+                lesson = excluded.lesson,
+                report_count = excluded.report_count,
+                updated_at = excluded.updated_at
+            """,
+            (entry_id[:80], source[:32], topic[:80], summary[:1200], lesson[:600], int(report_count or 0), now),
+        )
+
+
+def list_knowledge_entries(limit: int = 24) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM knowledge_base ORDER BY report_count DESC, updated_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_knowledge_for_topic(topic: str) -> dict[str, Any] | None:
+    t = (topic or "").strip().lower()
+    if not t:
+        return None
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM knowledge_base WHERE LOWER(topic) LIKE ? ORDER BY report_count DESC LIMIT 1",
+            (f"%{t}%",),
+        ).fetchone()
+    return dict(row) if row else None

@@ -1217,13 +1217,13 @@ async def spawn_specialist_agent_for_bounty(
                 "</untrusted_repo_data>\n"
             )
 
-        # Enrich authorized bug-bounty & security-audit tasks with HexBrain AI defensive intel
+        # Enrich ALL coding, API, Web3, and authorized audit bounties with HexBrain defensive intel + cached knowledge_base
         hexbrain_block = ""
-        if source == "bug_bounty" or archetype == "security_audit":
-            hb_txt = await build_hexbrain_context_for_bounty(bounty)
+        if not is_content_task:
+            hb_txt = await build_hexbrain_context_for_bounty(bounty, repo_snippets=repo_ctx.get("snippets", ""))
             if hb_txt:
                 hexbrain_block = f"\n<hexbrain_reference_data>\n{hb_txt}\n</hexbrain_reference_data>\n"
-                log_event(f"[{agent_id}] Loaded HexBrain AI reference intel for authorized audit.", level="info", source="hexbrain")
+                log_event(f"[{agent_id}] Loaded HexBrain AI defensive knowledge ({len(hb_txt)} chars).", level="info", source="hexbrain")
 
         # Autonomous Multi-Round Self-Evolving Loop (uses playbook winner first, then escalates!)
         first_prov = (
