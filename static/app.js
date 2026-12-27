@@ -169,10 +169,48 @@ function renderLogs(logs) {
   listEl.scrollTop = pinLogTop ? 0 : prevScroll;
 }
 
-function renderFailedAgents(agents, bountiesById) {
+function isClaimableCard(b, ag) {
+  if (!["ready_for_review", "submitted", "paid"].includes(b.status)) return false;
+  if (["FAKE_OR_MIRROR", "CROWDED"].includes(String(b.legit_status || ""))) return false;
+  if (["usd_only", "mismatch"].includes(String(b.chain_match || ""))) return false;
+  if (String(b.competition_note || "").startsWith("ASSIGNED to @")) return false;
+  if (b.status === "submitted" || b.status === "paid") return true;
+  if (!ag || ag.status !== "completed") return false;
+  const acc = String(b.agent_access || "CHECK_RULES").toUpperCase();
+  const hasRealPatch = Array.isArray(ag.files_created) && ag.files_created.includes("solution.patch");
+  const score = Number(ag.review_score || 0);
+  // Real GitHub PR ready & cleared
+  if (ag.repo_cloned && hasRealPatch && ag.syntax_ok && score >= 70 && !["NO_AI_POLICY", "HUMAN_ONLY"].includes(acc)) {
+    return true;
+  }
+  // Legit escrowed manual-submission bounty (e.g., Superteam Earn USDC)
+  if (!ag.repo_cloned && b.legit_status === "LEGIT_ESCROWED" && score >= 70) {
+    return true;
+  }
+  return false;
+}
+
+function claimSafetyNote(b, addr) {
+  const cur = (b.currency || "USD").toUpperCase();
+  const net = b.network || "exact network";
+  if (cur === "INR") return `Receive-only UPI: ${addr || "set in .env"}`;
+  if (!addr) return `Double-check ${cur} network (${net}) inside CoinDCX before pasting any address.`;
+  if (net === "Solana") return `Solana check: address must start with G7MV... (NEVER paste 0x...).`;
+  if (net === "TRON TRC-20") return `TRON check: address must start with T... (NEVER paste 0x...).`;
+  if (net === "Bitcoin Mainnet") return `BTC check: address must start with bc1q... (Mainnet only).`;
+  return `Network check (${net}): confirm ${cur} on ${net} inside CoinDCX before pasting.`;
+}
+
+function renderFailedAgents(agents, bounties, bountiesById) {
   const failed = (agents || []).filter((a) => a.status === "failed");
-  if (!failed.length) return `<div class="panel muted-text">No failed agents right now.</div>`;
-  return failed
+  const blocked = (bounties || []).filter(
+    (b) =>
+      b.legit_status === "FAKE_OR_MIRROR" ||
+      b.legit_status === "CROWDED" ||
+      (b.status === "ready_for_review" && !isClaimableCard(b, (agents || []).find((a) => a.bounty_id === b.id && a.status === "completed")))
+  );
+  if (!failed.length && !blocked.length) return `<div class="panel muted-text">Nothing hidden or failed right now.</div>`;
+  const failedHtml = failed
     .map((ag) => {
       const b = bountiesById[ag.bounty_id];
       const href = safeUrl(b?.url);
@@ -192,6 +230,24 @@ function renderFailedAgents(agents, bountiesById) {
       `;
     })
     .join("");
+  const blockedHtml = blocked.slice(0, 30)
+    .map((b) => {
+      const ag = (agents || []).find((a) => a.bounty_id === b.id && a.status === "completed");
+      const href = safeUrl(b.url);
+      const why = b.legit_reason || ag?.review_notes || b.chain_match || "Blocked by quality/policy gate";
+      return `
+        <article class="bounty-card failed">
+          <div class="card-top">
+            <div class="badges">${currencyBadge(b)}${legitBadge(b)}<span class="pill rose">HIDDEN</span></div>
+            <span class="repo-tag">${esc(b.company || b.source)}</span>
+          </div>
+          <h2 class="card-title">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(b.title)} ↗</a>` : esc(b.title)}</h2>
+          <div class="warn-line">${esc(String(why).slice(0, 200))}</div>
+        </article>
+      `;
+    })
+    .join("");
+  return failedHtml + blockedHtml;
 }
 
 function render() {
@@ -262,10 +318,30 @@ function render() {
 
   renderWalletSummary(wallet_tracker);
 
+  // Agent map (compute BEFORE pill counts so Claimable shows exact legit count!)
+  const agentByBounty = {};
+  for (const ag of agents || []) {
+    if (!agentByBounty[ag.bounty_id] || (ag.status === "completed" && agentByBounty[ag.bounty_id].status !== "completed")) {
+      agentByBounty[ag.bounty_id] = ag;
+    }
+  }
+  const bountiesById = {};
+  for (const b of bounties || []) bountiesById[b.id] = b;
+
+  const claimableList = (bounties || []).filter((b) => isClaimableCard(b, agentByBounty[b.id]));
+  const hiddenCount =
+    (agents || []).filter((a) => a.status === "failed").length +
+    (bounties || []).filter(
+      (b) =>
+        b.legit_status === "FAKE_OR_MIRROR" ||
+        b.legit_status === "CROWDED" ||
+        (b.status === "ready_for_review" && !isClaimableCard(b, agentByBounty[b.id]))
+    ).length;
+
   // KPIs
   document.getElementById("kpi-found").textContent = String(counts.total || 0);
   document.getElementById("kpi-matched-sub").textContent = `${counts.matched || 0} crypto/INR`;
-  document.getElementById("kpi-ready").textContent = String(counts.solved || 0);
+  document.getElementById("kpi-ready").textContent = String(claimableList.length);
   document.getElementById("kpi-prs-sub").textContent = `${counts.tracked_prs || 0} PRs tracked`;
   document.getElementById("kpi-agents").textContent = `${counts.agents_completed || 0} / ${counts.agents_failed || 0}`;
   document.getElementById("kpi-active-sub").textContent = `${counts.agents_active || 0} active`;
@@ -276,12 +352,12 @@ function render() {
 
   // Filter pill labels
   const pillLabels = {
-    solved: `Ready (${counts.solved || 0})`,
+    solved: `Claimable (${claimableList.length})`,
     matched: `Crypto/INR (${counts.matched || 0})`,
     working: `Solving (${counts.working || 0})`,
     highwin: "High Win",
     all: `All (${counts.total || 0})`,
-    failed: `Failed (${counts.agents_failed || 0})`,
+    failed: `Hidden (${hiddenCount})`,
   };
   document.querySelectorAll(".filter-pill").forEach((pill) => {
     const v = pill.dataset.view || "solved";
@@ -289,26 +365,17 @@ function render() {
     pill.classList.toggle("active", v === activeView);
   });
 
-  // Agent map
-  const agentByBounty = {};
-  for (const ag of agents || []) {
-    if (!agentByBounty[ag.bounty_id] || (ag.status === "completed" && agentByBounty[ag.bounty_id].status !== "completed")) {
-      agentByBounty[ag.bounty_id] = ag;
-    }
-  }
-  const bountiesById = {};
-  for (const b of bounties || []) bountiesById[b.id] = b;
-
   // Render bounty feed
   const feed = document.getElementById("approval-feed");
   if (activeView === "failed") {
-    feed.innerHTML = renderFailedAgents(agents, bountiesById);
+    feed.innerHTML = renderFailedAgents(agents, bounties, bountiesById);
   } else {
     let filtered = bounties || [];
-    if (activeView === "solved") filtered = filtered.filter((b) => ["ready_for_review", "submitted", "paid"].includes(b.status));
+    if (activeView === "solved") filtered = claimableList;
     else if (activeView === "working") filtered = filtered.filter((b) => b.status === "working");
-    else if (activeView === "matched") filtered = filtered.filter((b) => b.chain_match === "matched" || b.chain_match === "check");
-    else if (activeView === "highwin") filtered = filtered.filter((b) => Number(b.win_score || 0) >= 75);
+    else if (activeView === "matched") filtered = filtered.filter((b) => (b.chain_match === "matched" || b.chain_match === "check") && !["FAKE_OR_MIRROR", "CROWDED"].includes(String(b.legit_status || "")));
+    else if (activeView === "highwin") filtered = filtered.filter((b) => Number(b.win_score || 0) >= 75 && !["FAKE_OR_MIRROR", "CROWDED"].includes(String(b.legit_status || "")));
+    else if (activeView === "all") filtered = filtered.filter((b) => !["FAKE_OR_MIRROR"].includes(String(b.legit_status || "")));
 
     if (bountyQuery) {
       const q = bountyQuery.toLowerCase();
@@ -357,8 +424,16 @@ function render() {
           const legitLine = b.legit_reason ? `<div class="legit-reason"><strong>Legit Check:</strong> ${esc(b.legit_reason)}</div>` : "";
           const stepsList = Array.isArray(b.manual_steps) ? b.manual_steps : [];
           const stepsOpen = openSteps.has(b.id);
+          const isManualClaim = !ag?.repo_cloned || ["HUMAN_ONLY", "NO_AI_POLICY"].includes(acc);
           const stepsHtml = stepsOpen && stepsList.length
-            ? `<div class="steps-drawer"><strong>Exact Manual Steps:</strong><ol>${stepsList.map((st) => `<li>${esc(st)}</li>`).join("")}</ol></div>`
+            ? `<div class="steps-drawer">
+                <div class="steps-head">
+                  <span>${isManualClaim ? "Auto-claim not possible — Exact Manual Steps:" : "How to Submit &amp; Claim:"}</span>
+                  <span class="pill ${isManualClaim ? "amber" : "green"}">${isManualClaim ? "MANUAL CLAIM" : "1-CLICK PR"}</span>
+                </div>
+                <ol>${stepsList.map((st) => `<li>${esc(st)}</li>`).join("")}</ol>
+                <div class="claim-safety-note">${esc(claimSafetyNote(b, claimAddr))}</div>
+              </div>`
             : "";
 
           let actionsHtml = "";
@@ -391,7 +466,7 @@ function render() {
                 <span class="repo-tag">${esc(b.company || b.source)} · ${score}/100 · ${esc(ag.provider_route || "AI")}</span>
                 <div class="action-group">
                   ${primaryBtn}
-                  <button type="button" class="btn sm" data-toggle-steps="${esc(b.id)}">${stepsOpen ? "Hide Steps" : "Steps"}</button>
+                  <button type="button" class="btn sm" data-toggle-steps="${esc(b.id)}">${stepsOpen ? "Hide Claim Steps ▴" : "How to Claim ▾"}</button>
                   <button type="button" class="btn sm" data-check-legit="${esc(b.id)}">Check</button>
                   <button type="button" class="btn sm" data-toggle-patch="${esc(ag.id)}">${isOpen ? "Hide" : "Patch"}</button>
                   <a class="btn sm" href="/api/agents/${esc(ag.id)}/zip" target="_blank" rel="noopener noreferrer">ZIP</a>
@@ -426,7 +501,7 @@ function render() {
                 <span class="repo-tag">${esc(b.company || b.source)}${b.competition_note ? " · " + esc(b.competition_note.slice(0, 48)) : ""}</span>
                 <div class="action-group">
                   <button type="button" class="btn sm" data-check-legit="${esc(b.id)}">Check</button>
-                  <button type="button" class="btn sm" data-toggle-steps="${esc(b.id)}">${stepsOpen ? "Hide Steps" : "Steps"}</button>
+                  <button type="button" class="btn sm" data-toggle-steps="${esc(b.id)}">${stepsOpen ? "Hide Claim Steps ▴" : "How to Claim ▾"}</button>
                   <button type="button" class="btn sm primary" data-solve-now="${esc(b.id)}">${ag?.status === "failed" ? "Retry" : "Solve"}</button>
                   ${href ? `<a class="btn sm" href="${esc(href)}" target="_blank" rel="noopener noreferrer">Open ↗</a>` : ""}
                 </div>
@@ -449,7 +524,9 @@ function render() {
                 </div>
                 ${statusPill(b.status)}
               </div>
-              <h2 class="card-title">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(b.title)} ↗</a>` : esc(b.title)}</h2>
+              <div class="card-click-head" data-toggle-steps="${esc(b.id)}" title="Click to show exact claim steps">
+                <h2 class="card-title">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(b.title)} ↗</a>` : esc(b.title)}</h2>
+              </div>
               ${warnHtml}
               ${legitLine}
               ${metaHtml}
@@ -472,7 +549,8 @@ function render() {
 
   // Dynamic listeners
   feed.querySelectorAll("[data-toggle-steps]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", async (e) => {
+      if (e.target && e.target.closest && e.target.closest("a")) return;
       const bid = btn.dataset.toggleSteps || "";
       if (openSteps.has(bid)) {
         openSteps.delete(bid);
