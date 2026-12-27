@@ -412,6 +412,57 @@ a:hover { text-decoration: underline; }
   border-left: 3px solid var(--emerald);
   color: #d1fae5;
 }
+
+.x-drawer {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(167, 139, 250, 0.45);
+  background: rgba(15, 23, 42, 0.9);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.x-drawer-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  font-weight: 700;
+  color: #ddd6fe;
+}
+.x-drawer-tip {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+.x-tweet-row {
+  border: 1px solid var(--border);
+  background: var(--bg-deep);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.x-tweet-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.x-tweet-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #e2e8f0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+}
 .card-click-head { cursor: pointer; }
 .card-click-head:hover .card-title a { color: var(--accent); }
 .legit-reason {

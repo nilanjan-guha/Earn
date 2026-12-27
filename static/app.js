@@ -10,9 +10,87 @@ let logQuery = "";
 let pinLogTop = true;
 const openPatches = new Set();
 const openSteps = new Set();
+const openXThreads = new Set();
+const xThreadCache = new Map();
 const confirmSubmitOpen = new Set();
 const submittingAgents = new Set();
 const submitErrors = new Map();
+
+function splitIntoTweets(rawText) {
+  const cleaned = String(rawText || "")
+    .replace(/^===FILE:[^\r\n]*\r?\n?/gm, "")
+    .replace(/\r?\n?===END_FILE(?:===)?\s*$/gm, "")
+    .replace(/^#\s+[^\r\n]+\r?\n+/m, "")
+    .trim();
+  if (!cleaned) return [];
+
+  // Format 1: === Tweet 1 === / === Post 1 ===
+  if (/^===\s*(?:Tweet|Post)\s+\d+\s*===/im.test(cleaned)) {
+    return cleaned
+      .split(/^===\s*(?:Tweet|Post)\s+\d+\s*===\s*$/im)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  // Format 2: "1/ ..." / "2/ ..." at start of line
+  const slashParts = cleaned.split(/(?=^\d{1,2}\/\s+)/m).map((s) => s.trim()).filter(Boolean);
+  if (slashParts.length >= 2 && /^\d{1,2}\/\s+/.test(slashParts[0])) {
+    return slashParts.map((s) => s.replace(/^\d{1,2}\/\s+/, "").trim()).filter(Boolean);
+  }
+  // Format 3: "Tweet 1:" / "Post 1:"
+  const labelParts = cleaned.split(/(?=^(?:Tweet|Post)\s+\d+\s*[:\-])/im).map((s) => s.trim()).filter(Boolean);
+  if (labelParts.length >= 2 && /^(?:Tweet|Post)\s+\d+\s*[:\-]/i.test(labelParts[0])) {
+    return labelParts.map((s) => s.replace(/^(?:Tweet|Post)\s+\d+\s*[:\-]\s*/i, "").trim()).filter(Boolean);
+  }
+  // Fallback: paragraph blocks
+  return cleaned.split(/\n{2,}/).map((s) => s.trim()).filter(Boolean);
+}
+
+function renderXDrawerHtml(agId) {
+  if (!openXThreads.has(agId)) return "";
+  const tweets = xThreadCache.get(agId);
+  if (!tweets) {
+    return `<div class="x-drawer"><div class="x-drawer-head"><span>Loading thread...</span></div></div>`;
+  }
+  if (!tweets.length) {
+    return `<div class="x-drawer"><div class="x-drawer-head"><span>No thread content found.</span><button type="button" class="btn xs" data-close-x="${esc(agId)}">Close</button></div></div>`;
+  }
+  const total = tweets.length;
+  const rowsHtml = tweets
+    .map((tw, idx) => {
+      const len = tw.length;
+      const lenCls = len <= 280 ? "green" : "amber";
+      const intentUrl = safeUrl(`https://x.com/intent/tweet?text=${encodeURIComponent(tw)}`);
+      return `
+        <div class="x-tweet-row">
+          <div class="x-tweet-top">
+            <div class="badges">
+              <span class="pill violet">${idx + 1}/${total}</span>
+              <span class="pill ${lenCls}">${len}/280</span>
+            </div>
+            <div class="action-group">
+              ${idx === 0 && intentUrl ? `<a class="btn xs emerald" href="${esc(intentUrl)}" target="_blank" rel="noopener noreferrer">Post 1/${total} in X ↗</a>` : ""}
+              <button type="button" class="btn xs" data-copy-tweet-ag="${esc(agId)}" data-copy-tweet-idx="${idx}">Copy ${idx + 1}/${total}</button>
+            </div>
+          </div>
+          <pre class="x-tweet-text">${esc(tw)}</pre>
+        </div>
+      `;
+    })
+    .join("");
+  return `
+    <div class="x-drawer">
+      <div class="x-drawer-head">
+        <span>Free X Thread Composer (${total} post${total === 1 ? "" : "s"} · No password / No API key)</span>
+        <div class="action-group">
+          <button type="button" class="btn xs" data-copy-post="${esc(agId)}">Copy All</button>
+          <button type="button" class="btn xs" data-close-x="${esc(agId)}">Close</button>
+        </div>
+      </div>
+      <div class="x-drawer-tip">Click <strong>Post 1/${total} in X ↗</strong> (opens your logged-in X with Tweet 1 pre-filled) → click <strong>+</strong> in X to add Tweet 2..${total} using <strong>Copy</strong> → post → copy the live URL → click <strong>Open Bounty ↗</strong> to submit!</div>
+      ${rowsHtml}
+    </div>
+  `;
+}
 
 function esc(str) {
   return String(str ?? "")
@@ -469,7 +547,7 @@ function render() {
               ? `<button type="button" class="btn sm emerald" data-open-submit="${esc(ag.id)}">Review &amp; Submit PR</button>`
               : ag.repo_cloned
               ? `<button type="button" class="btn sm" disabled title="${esc(ag.review_notes || blockReason)}">Blocked (${esc(blockReason)})</button>${!restricted ? `<button type="button" class="btn sm primary" data-solve-now="${esc(b.id)}">Re-Solve</button>` : ""}`
-              : `${href ? `<a class="btn sm primary" href="${esc(href)}" target="_blank" rel="noopener noreferrer">Open Bounty ↗</a>` : ""}<button type="button" class="btn sm emerald" data-copy-post="${esc(ag.id)}">Copy Post</button><button type="button" class="btn sm" data-copy-claim="${esc(ag.id)}">Copy Claim</button>`;
+              : `${href ? `<a class="btn sm primary" href="${esc(href)}" target="_blank" rel="noopener noreferrer">Open Bounty ↗</a>` : ""}<button type="button" class="btn sm emerald" data-open-x="${esc(ag.id)}">${openXThreads.has(ag.id) ? "Hide X Helper" : "Post in X ↗"}</button><button type="button" class="btn sm" data-copy-post="${esc(ag.id)}">Copy Post</button><button type="button" class="btn sm" data-copy-claim="${esc(ag.id)}">Copy Claim</button>`;
 
             actionsHtml = `
               <div class="card-actions">
@@ -501,7 +579,7 @@ function render() {
               : errText
               ? `<div class="warn-line">${esc(errText)}</div>`
               : "";
-            patchBoxHtml = `<pre id="patch-box-${esc(ag.id)}" class="inline-patch ${isOpen ? "" : "hidden"}">Loading...</pre>`;
+            patchBoxHtml = `${renderXDrawerHtml(ag.id)}<pre id="patch-box-${esc(ag.id)}" class="inline-patch ${isOpen ? "" : "hidden"}">Loading...</pre>`;
           } else if (b.status === "working") {
             actionsHtml = `
               <div class="card-actions">
@@ -713,6 +791,46 @@ function render() {
         submittingAgents.delete(agId);
         render();
       }
+    });
+  });
+
+  feed.querySelectorAll("[data-open-x]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const agId = btn.dataset.openX || "";
+      if (openXThreads.has(agId)) {
+        openXThreads.delete(agId);
+        render();
+        return;
+      }
+      openXThreads.add(agId);
+      if (!xThreadCache.has(agId)) {
+        render();
+        try {
+          const res = await fetch(`/api/agents/${encodeURIComponent(agId)}/solution`);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          xThreadCache.set(agId, splitIntoTweets(await res.text()));
+        } catch (err) {
+          toast(`Thread load error: ${err.message}`);
+          xThreadCache.set(agId, []);
+        }
+      }
+      render();
+    });
+  });
+
+  feed.querySelectorAll("[data-close-x]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      openXThreads.delete(btn.dataset.closeX || "");
+      render();
+    });
+  });
+
+  feed.querySelectorAll("[data-copy-tweet-ag]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const agId = btn.dataset.copyTweetAg || "";
+      const idx = Number(btn.dataset.copyTweetIdx || 0);
+      const list = xThreadCache.get(agId) || [];
+      if (list[idx]) await copyText(list[idx], `Tweet ${idx + 1}/${list.length}`);
     });
   });
 

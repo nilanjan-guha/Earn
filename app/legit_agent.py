@@ -74,9 +74,9 @@ def _build_manual_steps(
 
     if src == "superteam_bounty":
         return [
-            "Click Copy Post (ready-to-post human-style draft) — give it a quick 15-second fact check.",
-            "Paste directly to X/Twitter (or required platform) under your own account and grab the live post URL.",
-            "Click Open Bounty ↗ → log in to Superteam Earn → submit your link (note contest rules if AI disclosure is asked).",
+            "Click Post in X ↗ (free pre-filled Tweet 1 + 1-click Copy buttons for Tweet 2..N — no password or API key needed).",
+            "Click Post 1/N in X ↗, click '+' in X to add each remaining tweet with Copy, and post from your logged-in account.",
+            "Copy the live X thread URL, click Open Bounty ↗ → log in to Superteam Earn → paste & submit.",
             f"Click Copy {cur} and double-check network is {net} (Solana starts with G7MV..., NEVER 0x...).",
             f"If selected and paid into CoinDCX, sell {cur} → INR inside CoinDCX and withdraw to your bank.",
         ]
