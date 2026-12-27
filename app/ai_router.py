@@ -491,9 +491,16 @@ def _build_route_plan(
 
     if prov != "auto":
         plan = [(prov, model_override or default_for(prov))]
-        for fb in ["gemini", "abliteration", "cloudflare", "openrouter"]:
-            if fb != prov:
-                plan.append((fb, default_for(fb)))
+        # Always include gemini-3.5-flash-lite before slower/quota-capped providers!
+        for candidate in [
+            ("gemini", "gemini-3.5-flash-lite"),
+            ("gemini", default_for("gemini")),
+            ("abliteration", default_for("abliteration")),
+            ("cloudflare", default_for("cloudflare")),
+            ("openrouter", default_for("openrouter")),
+        ]:
+            if candidate not in plan:
+                plan.append(candidate)
         return plan
 
     mode = (task_mode or "standard").lower().strip()

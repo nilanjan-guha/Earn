@@ -266,6 +266,8 @@ def _format_age(age_hours: float | None) -> str:
 NOISE_TITLE_PATTERNS = (
     "[bounty proposal]",
     "bounty proposal",
+    "[bounty suggestion",
+    "bounty suggestion",
     "proposal:",
     "[proposal]",
     "[payout]",

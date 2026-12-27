@@ -511,12 +511,31 @@ def _verify_generated_files_sync(
     return False, f"Verification FAILED ({len(errors)} issue(s)): " + " | ".join(errors[:3]), errors
 
 
+def _check_github_repo_size_kb_sync(repo_slug: str) -> int:
+    """Quick GitHub API check for repo size (in KB) before cloning so multi-GB monorepos don't time out."""
+    try:
+        headers = {"User-Agent": "EarnBountyAgent/4.0", "Accept": "application/vnd.github+json"}
+        gh_tok = os.getenv("GITHUB_TOKEN", "").strip()
+        if gh_tok:
+            headers["Authorization"] = f"Bearer {gh_tok}"
+        with httpx.Client(timeout=5.0, headers=headers) as client:
+            r = client.get(f"https://api.github.com/repos/{repo_slug}")
+            if r.status_code == 200:
+                return int(r.json().get("size") or 0)
+    except Exception:
+        pass
+    return 0
+
+
 def _clone_and_collect_repo_context_sync(
     owner: str, repo: str, bounty_title: str, bounty_desc: str, repo_dir: Path
 ) -> dict[str, Any]:
     repo_slug = f"{owner}/{repo}"
     if not GH_REPO_SLUG_RE.fullmatch(repo_slug):
         return {"cloned": False, "error": "Invalid GitHub owner/repo slug"}
+    size_kb = _check_github_repo_size_kb_sync(repo_slug)
+    if size_kb > 200_000:
+        raise RuntimeError(f"REPO_TOO_LARGE: {repo_slug} is {size_kb // 1024} MB (>200 MB cap) — skipped to save disk/time.")
     clone_url = f"https://github.com/{repo_slug}.git"
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -1409,13 +1428,25 @@ async def spawn_specialist_agent_for_bounty(
             if repo_ctx.get("cloned") and applied_repo_paths:
                 git_status_txt, diff_stat_summary, patch_txt = await asyncio.to_thread(_generate_git_diff_sync, repo_dir)
 
-            critic = await _run_cross_model_critic(
-                bounty_title=bounty["title"],
-                full_issue=full_issue_text,
-                patch_or_solution=patch_txt or _strip_file_wrappers(solve_res["text"]),
-                syntax_report=f"{syntax_report} | Diff: {diff_stat_summary or 'new files'}",
-                primary_provider=solve_res["provider"],
-            )
+            if repo_ctx.get("cloned") and not patch_txt.strip():
+                syntax_ok = False
+                no_edit_msg = "No repo file edits parsed — output MUST include ===REPLACE:=== or ===FILE:=== blocks targeting real repo paths!"
+                syntax_errors = [no_edit_msg] + syntax_errors
+                syntax_report = no_edit_msg
+                critic = {
+                    "score": 0,
+                    "verdict": no_edit_msg,
+                    "issues": [no_edit_msg],
+                    "critic_route": "guard",
+                }
+            else:
+                critic = await _run_cross_model_critic(
+                    bounty_title=bounty["title"],
+                    full_issue=full_issue_text,
+                    patch_or_solution=patch_txt or _strip_file_wrappers(solve_res["text"]),
+                    syntax_report=f"{syntax_report} | Diff: {diff_stat_summary or 'new files'}",
+                    primary_provider=solve_res["provider"],
+                )
 
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
             record_model_telemetry(
@@ -1569,6 +1600,9 @@ async def spawn_specialist_agent_for_bounty(
             },
         )
 
+        if not patch_txt and repo_ctx.get("cloned"):
+            raise RuntimeError(f"Model produced no repo file edits (Critic {critic['score']}/100) — retrying with alternate model.")
+
         updated_bounty = update_job(
             bounty_id,
             {
@@ -1582,9 +1616,6 @@ async def spawn_specialist_agent_for_bounty(
                 "invoice_path": str(inv_path),
             },
         )
-
-        if not patch_txt and repo_ctx.get("cloned"):
-            raise RuntimeError(f"Model produced no repo file edits (Critic {critic['score']}/100) — retrying with alternate model.")
 
         log_event(
             f"Specialist '{agent_name}' finished ({progression}) | Syntax={'OK' if syntax_ok else 'WARN'} | ZIP ready.",
@@ -1603,20 +1634,22 @@ async def spawn_specialist_agent_for_bounty(
             "improvement_history": improvement_history,
         }
     except Exception as exc:
-        retries = int((get_job(bounty_id) or {}).get("retry_count") or 0) + 1
+        err_str = str(exc)
+        no_retry = "REPO_TOO_LARGE" in err_str or ("timed out after" in err_str.lower() and "clone" in err_str.lower())
+        retries = 2 if no_retry else int((get_job(bounty_id) or {}).get("retry_count") or 0) + 1
         last_prov = (last_solve_res.get("provider") or provider_override or "") if "last_solve_res" in locals() else provider_override
-        update_job(
-            bounty_id,
-            {
-                "status": "discovered" if retries < 2 else "failed",
-                "retry_count": retries,
-                "route_used": last_prov,
-            },
-        )
+        fail_updates: dict[str, Any] = {
+            "status": "discovered" if retries < 2 else "failed",
+            "retry_count": retries,
+            "route_used": last_prov,
+        }
+        if no_retry:
+            fail_updates["competition_note"] = err_str[:160]
+        update_job(bounty_id, fail_updates)
         freed = remove_agent_workspace(agent_id, repo_only=False)
         delete_spawned_agent_row(agent_id)
         log_event(
-            f"Agent [{agent_id}] failed (attempt {retries}/2, auto-removed, {freed:.1f} MB freed): {str(exc)[:140]}",
+            f"Agent [{agent_id}] failed (attempt {retries}/2, auto-removed, {freed:.1f} MB freed): {err_str[:140]}",
             level="warn",
             source="cleanup",
         )
