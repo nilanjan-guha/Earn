@@ -74,9 +74,9 @@ def _build_manual_steps(
 
     if src == "superteam_bounty":
         return [
-            "Click ZIP and open SOLUTION.md — read and rewrite it in your own words.",
-            "Post or prepare the required deliverable under your own account (e.g., X/Twitter link).",
-            "Click Open Bounty ↗ → log in to Superteam Earn → submit your link.",
+            "Click Copy Post (ready-to-post human-style draft) — give it a quick 15-second fact check.",
+            "Paste directly to X/Twitter (or required platform) under your own account and grab the live post URL.",
+            "Click Open Bounty ↗ → log in to Superteam Earn → submit your link (note contest rules if AI disclosure is asked).",
             f"Click Copy {cur} and double-check network is {net} (Solana starts with G7MV..., NEVER 0x...).",
             f"If selected and paid into CoinDCX, sell {cur} → INR inside CoinDCX and withdraw to your bank.",
         ]

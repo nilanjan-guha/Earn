@@ -681,6 +681,31 @@ async def get_agent_claim_message(agent_id: str):
     return PlainTextResponse(claim_file.read_text(encoding="utf-8", errors="replace"))
 
 
+@app.get("/api/agents/{agent_id}/solution", response_class=PlainTextResponse)
+async def get_agent_solution_post(agent_id: str):
+    """Return clean ready-to-post content (no ===FILE:/===END_FILE wrappers) for 1-click Copy Post."""
+    import re as _re
+
+    agent = get_spawned_agent(agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    sol_dir = (AGENTS_DIR / agent_id / "solution").resolve()
+    if not sol_dir.is_relative_to(AGENTS_DIR.resolve()) or not sol_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Solution post not found")
+    candidates = [sol_dir / "POST.md", sol_dir / "SOLUTION.md"]
+    candidates.extend(sorted(p for p in sol_dir.rglob("*.md") if p not in candidates)[:3])
+    for fp in candidates:
+        resolved = fp.resolve()
+        if resolved.is_relative_to(sol_dir) and resolved.is_file():
+            raw = resolved.read_text(encoding="utf-8", errors="replace").strip()
+            # Strip any stray wrapper markers from older runs
+            cleaned = _re.sub(r"^===FILE:[^\r\n]*\r?\n?", "", raw)
+            cleaned = _re.sub(r"\r?\n?===END_FILE(?:===)?\s*$", "", cleaned).strip()
+            if cleaned:
+                return PlainTextResponse(cleaned)
+    raise HTTPException(status_code=404, detail="Ready-to-post draft not found")
+
+
 @app.get("/api/agents/{agent_id}/zip")
 async def download_agent_zip(agent_id: str):
     agent = get_spawned_agent(agent_id)

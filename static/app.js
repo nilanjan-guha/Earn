@@ -468,8 +468,8 @@ function render() {
               : prAllowed
               ? `<button type="button" class="btn sm emerald" data-open-submit="${esc(ag.id)}">Review &amp; Submit PR</button>`
               : ag.repo_cloned
-              ? `<button type="button" class="btn sm" disabled title="${esc(ag.review_notes || blockReason)}">Blocked (${esc(blockReason)})</button>`
-              : `${href ? `<a class="btn sm primary" href="${esc(href)}" target="_blank" rel="noopener noreferrer">Open Bounty ↗</a>` : ""}<button type="button" class="btn sm" data-copy-claim="${esc(ag.id)}">Copy Claim</button>`;
+              ? `<button type="button" class="btn sm" disabled title="${esc(ag.review_notes || blockReason)}">Blocked (${esc(blockReason)})</button>${!restricted ? `<button type="button" class="btn sm primary" data-solve-now="${esc(b.id)}">Re-Solve</button>` : ""}`
+              : `${href ? `<a class="btn sm primary" href="${esc(href)}" target="_blank" rel="noopener noreferrer">Open Bounty ↗</a>` : ""}<button type="button" class="btn sm emerald" data-copy-post="${esc(ag.id)}">Copy Post</button><button type="button" class="btn sm" data-copy-claim="${esc(ag.id)}">Copy Claim</button>`;
 
             actionsHtml = `
               <div class="card-actions">
@@ -712,6 +712,18 @@ function render() {
       } finally {
         submittingAgents.delete(agId);
         render();
+      }
+    });
+  });
+
+  feed.querySelectorAll("[data-copy-post]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        const res = await fetch(`/api/agents/${encodeURIComponent(btn.dataset.copyPost || "")}/solution`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        await copyText(await res.text(), "Ready-to-post draft");
+      } catch (err) {
+        toast(`Error: ${err.message}`);
       }
     });
   });

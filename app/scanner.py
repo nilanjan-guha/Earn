@@ -65,6 +65,13 @@ INJECTION_BAIT_PATTERNS = (
     "paste your .env",
     "reveal your secret",
     "share your private key",
+    "bitpont.com/developers/api-reference",
+    "i work on bitpont",
+    "i'm with bitpont",
+    "i’m with bitpont",
+    "lead codex.",
+    "lead codex,",
+    "2027 gesperrt",
 )
 
 
