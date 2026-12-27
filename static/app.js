@@ -9,6 +9,7 @@ let bountyQuery = "";
 let logQuery = "";
 let pinLogTop = true;
 const openPatches = new Set();
+const openSteps = new Set();
 const confirmSubmitOpen = new Set();
 
 function esc(str) {
@@ -114,6 +115,16 @@ function renderWalletSummary(wt) {
   el.textContent = parts.length ? parts.join(" · ") : "RPC sync pending";
 }
 
+function legitBadge(b) {
+  const s = String(b.legit_status || "UNCHECKED").toUpperCase();
+  if (s === "LEGIT_ESCROWED") return `<span class="pill green">VERIFIED ESCROW</span>`;
+  if (s === "LIKELY_LEGIT") return `<span class="pill blue">CHECK ESCROW</span>`;
+  if (s === "UNFUNDED_OR_CLAIM_FIRST") return `<span class="pill amber">NOT ESCROWED</span>`;
+  if (s === "CROWDED") return `<span class="pill amber">CROWDED</span>`;
+  if (s === "FAKE_OR_MIRROR") return `<span class="pill rose">SKIP: FAKE/MIRROR</span>`;
+  return "";
+}
+
 function matchesLogFilter(l) {
   const src = String(l.source || "").toLowerCase();
   const lvl = String(l.level || "").toLowerCase();
@@ -121,7 +132,7 @@ function matchesLogFilter(l) {
 
   if (activeLogFilter === "warn" && !["warn", "error"].includes(lvl)) return false;
   if (activeLogFilter === "solve" && !["orchestrator", "self_improve", "hexbrain", "preflight", "cleanup", "policy"].includes(src) && !src.startsWith("agent_")) return false;
-  if (activeLogFilter === "scout" && !["scout", "tracker", "obscura", "shield"].includes(src)) return false;
+  if (activeLogFilter === "scout" && !["scout", "tracker", "obscura", "shield", "legit"].includes(src)) return false;
   if (activeLogFilter === "pr" && !["github_pr", "payout", "upi"].includes(src)) return false;
 
   if (logQuery) {
@@ -343,6 +354,12 @@ function render() {
 
           const noteText = ag?.status === "completed" ? String(ag.review_notes || "").slice(0, 210) : "";
           const metaHtml = noteText ? `<div class="card-meta-note">${esc(noteText)}</div>` : "";
+          const legitLine = b.legit_reason ? `<div class="legit-reason"><strong>Legit Check:</strong> ${esc(b.legit_reason)}</div>` : "";
+          const stepsList = Array.isArray(b.manual_steps) ? b.manual_steps : [];
+          const stepsOpen = openSteps.has(b.id);
+          const stepsHtml = stepsOpen && stepsList.length
+            ? `<div class="steps-drawer"><strong>Exact Manual Steps:</strong><ol>${stepsList.map((st) => `<li>${esc(st)}</li>`).join("")}</ol></div>`
+            : "";
 
           let actionsHtml = "";
           let confirmBoxHtml = "";
@@ -374,6 +391,8 @@ function render() {
                 <span class="repo-tag">${esc(b.company || b.source)} · ${score}/100 · ${esc(ag.provider_route || "AI")}</span>
                 <div class="action-group">
                   ${primaryBtn}
+                  <button type="button" class="btn sm" data-toggle-steps="${esc(b.id)}">${stepsOpen ? "Hide Steps" : "Steps"}</button>
+                  <button type="button" class="btn sm" data-check-legit="${esc(b.id)}">Check</button>
                   <button type="button" class="btn sm" data-toggle-patch="${esc(ag.id)}">${isOpen ? "Hide" : "Patch"}</button>
                   <a class="btn sm" href="/api/agents/${esc(ag.id)}/zip" target="_blank" rel="noopener noreferrer">ZIP</a>
                   ${claimAddr ? `<button type="button" class="btn sm" data-copy-addr="${esc(claimAddr)}" data-copy-cur="${esc(cur)}">Copy ${esc(cur)}</button>` : ""}
@@ -406,6 +425,8 @@ function render() {
               <div class="card-actions">
                 <span class="repo-tag">${esc(b.company || b.source)}${b.competition_note ? " · " + esc(b.competition_note.slice(0, 48)) : ""}</span>
                 <div class="action-group">
+                  <button type="button" class="btn sm" data-check-legit="${esc(b.id)}">Check</button>
+                  <button type="button" class="btn sm" data-toggle-steps="${esc(b.id)}">${stepsOpen ? "Hide Steps" : "Steps"}</button>
                   <button type="button" class="btn sm primary" data-solve-now="${esc(b.id)}">${ag?.status === "failed" ? "Retry" : "Solve"}</button>
                   ${href ? `<a class="btn sm" href="${esc(href)}" target="_blank" rel="noopener noreferrer">Open ↗</a>` : ""}
                 </div>
@@ -418,6 +439,7 @@ function render() {
               <div class="card-top">
                 <div class="badges">
                   ${currencyBadge(b)}
+                  ${legitBadge(b)}
                   <span class="pill green">${esc(b.budget_text || "Paid")}</span>
                   <span class="pill ${winCls}">Win ${winScore}%</span>
                   ${isClaimed ? `<span class="pill rose">CLAIMED</span>` : ""}
@@ -429,9 +451,11 @@ function render() {
               </div>
               <h2 class="card-title">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(b.title)} ↗</a>` : esc(b.title)}</h2>
               ${warnHtml}
+              ${legitLine}
               ${metaHtml}
               ${actionsHtml}
               ${confirmBoxHtml}
+              ${stepsHtml}
               ${patchBoxHtml}
             </article>
           `;
@@ -447,6 +471,52 @@ function render() {
   });
 
   // Dynamic listeners
+  feed.querySelectorAll("[data-toggle-steps]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const bid = btn.dataset.toggleSteps || "";
+      if (openSteps.has(bid)) {
+        openSteps.delete(bid);
+        render();
+        return;
+      }
+      const b = bountiesById[bid];
+      if (!b || !Array.isArray(b.manual_steps) || !b.manual_steps.length) {
+        btn.disabled = true;
+        btn.textContent = "Checking...";
+        try {
+          await api(`/api/bounties/${encodeURIComponent(bid)}/verify`, { method: "POST" });
+          openSteps.add(bid);
+          await refresh();
+        } catch (err) {
+          toast(`Verify error: ${err.message}`);
+          btn.disabled = false;
+          btn.textContent = "Steps";
+        }
+        return;
+      }
+      openSteps.add(bid);
+      render();
+    });
+  });
+
+  feed.querySelectorAll("[data-check-legit]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const bid = btn.dataset.checkLegit || "";
+      btn.disabled = true;
+      btn.textContent = "...";
+      try {
+        const res = await api(`/api/bounties/${encodeURIComponent(bid)}/verify`, { method: "POST" });
+        toast(`${res.verdict.legit_status}: ${res.verdict.legit_reason}`, 5000);
+        openSteps.add(bid);
+        await refresh();
+      } catch (err) {
+        toast(`Check error: ${err.message}`);
+        btn.disabled = false;
+        btn.textContent = "Check";
+      }
+    });
+  });
+
   feed.querySelectorAll("[data-toggle-patch]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const agId = btn.dataset.togglePatch || "";

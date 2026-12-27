@@ -70,6 +70,7 @@ from app.hexbrain import (
     is_hexbrain_configured,
     search_disclosed_reports,
 )
+from app.legit_agent import verify_batch_legitimacy, verify_bounty_legitimacy
 from app.tracker import fetch_wallet_tracker, get_cached_wallet_tracker, sync_upstream_bounty_statuses
 
 STATIC_DIR = BASE_DIR / "static"
@@ -155,6 +156,8 @@ async def _run_autopilot_solve_batch(max_count: int = 2) -> int:
                 return False
             if b.get("agent_access") in {"HUMAN_ONLY", "NO_AI_POLICY"}:
                 return False
+            if b.get("legit_status") in {"FAKE_OR_MIRROR", "CROWDED"}:
+                return False
             if int(b.get("retry_count") or 0) >= 2:
                 return False
             existing = get_agents_for_bounty(b["id"])
@@ -232,6 +235,7 @@ async def _trigger_bounty_scan(sources: list[str] | None = None) -> dict[str, An
         res = await run_bounty_scan(sources=sources)
         _backfill_bounty_currencies()
         cleanup_agent_workspaces()
+        await verify_batch_legitimacy(max_checks=10)
         await reaudit_critic_offline_agents(max_count=2)
         await sync_upstream_bounty_statuses(max_checks=10)
         await fetch_wallet_tracker(force=False)
@@ -759,6 +763,17 @@ async def add_custom_bounty(payload: CustomBountyRequest):
 @app.post("/api/agents/cleanup")
 async def cleanup_agents_endpoint():
     return cleanup_agent_workspaces()
+
+
+@app.post("/api/bounties/{bounty_id}/verify")
+async def verify_bounty_endpoint(bounty_id: str):
+    try:
+        verdict = await verify_bounty_legitimacy(bounty_id)
+        return {"ok": True, "verdict": verdict, "bounty": get_job(bounty_id)}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/api/bounties/{bounty_id}/status")

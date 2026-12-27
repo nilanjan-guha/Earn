@@ -63,6 +63,10 @@ def init_db() -> None:
                 payout_instructions TEXT DEFAULT '',
                 agent_access TEXT DEFAULT 'CHECK_RULES',
                 pr_checklist TEXT DEFAULT '',
+                retry_count INTEGER DEFAULT 0,
+                legit_status TEXT DEFAULT 'UNCHECKED',
+                legit_reason TEXT DEFAULT '',
+                manual_steps TEXT DEFAULT '[]',
                 updated_at TEXT NOT NULL
             );
 
@@ -175,6 +179,9 @@ def init_db() -> None:
             ("agent_access", "TEXT DEFAULT 'CHECK_RULES'"),
             ("pr_checklist", "TEXT DEFAULT ''"),
             ("retry_count", "INTEGER DEFAULT 0"),
+            ("legit_status", "TEXT DEFAULT 'UNCHECKED'"),
+            ("legit_reason", "TEXT DEFAULT ''"),
+            ("manual_steps", "TEXT DEFAULT '[]'"),
         ]:
             if col not in job_cols:
                 conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
@@ -326,6 +333,11 @@ def _row_to_job(row: sqlite3.Row) -> dict[str, Any]:
         d["tags"] = json.loads(d.get("tags") or "[]")
     except Exception:
         d["tags"] = []
+    try:
+        ms = json.loads(d.get("manual_steps") or "[]")
+        d["manual_steps"] = ms if isinstance(ms, list) else []
+    except Exception:
+        d["manual_steps"] = []
     d["human_action_needed"] = bool(d.get("human_action_needed"))
     d["human_approved"] = bool(d.get("human_approved"))
     return d
@@ -472,6 +484,9 @@ def update_job(job_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
         "agent_access",
         "pr_checklist",
         "retry_count",
+        "legit_status",
+        "legit_reason",
+        "manual_steps",
     }
     clean: dict[str, Any] = {}
     for k, v in fields.items():
