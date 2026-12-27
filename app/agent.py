@@ -747,6 +747,8 @@ async def _run_cross_model_critic(
             "reject", "spoof", "cheat", "bypass", "do not submit", "fake",
             "unmergeable", "not mergeable", "do not merge", "does not solve",
             "completely absent", "wrong file path", "not ready",
+            "missing the implementation", "only includes test code",
+            "missing implementation", "no implementation changes",
         )
         if any(k in v_low for k in reject_terms):
             score = min(score, 30)

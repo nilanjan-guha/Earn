@@ -134,14 +134,17 @@ async def _run_autopilot_solve_batch(max_count: int = 2) -> int:
     solved = 0
     sem = asyncio.Semaphore(2)
     try:
-        def _eligible(b: dict[str, Any], require_crypto_match: bool) -> bool:
+        def _eligible(b: dict[str, Any]) -> bool:
             if b.get("scam_risk") == "high":
                 return False
             if b.get("source") not in {"github_bounty", "superteam_bounty", "devpost_challenge", "custom"}:
                 return False
-            if require_crypto_match and b.get("chain_match") == "usd_only":
+            # Strict Crypto / INR priority: skip USD-only bounties since user has no USD payout account
+            if b.get("chain_match") not in {"matched", "check"}:
                 return False
             if str(b.get("competition_note") or "").startswith("ASSIGNED to @"):
+                return False
+            if b.get("agent_access") in {"HUMAN_ONLY", "NO_AI_POLICY"}:
                 return False
             if int(b.get("retry_count") or 0) >= 2:
                 return False
@@ -151,12 +154,8 @@ async def _run_autopilot_solve_batch(max_count: int = 2) -> int:
             return True
 
         candidates = [
-            b for b in list_jobs(status="discovered", source="all", limit=100) if _eligible(b, True)
+            b for b in list_jobs(status="discovered", source="all", limit=200) if _eligible(b)
         ][:max_count]
-        if not candidates:
-            candidates = [
-                b for b in list_jobs(status="discovered", source="all", limit=100) if _eligible(b, False)
-            ][:max_count]
 
         async def _solve_one(bounty: dict[str, Any]) -> int:
             async with sem:
@@ -440,8 +439,11 @@ async def get_state(status: str = "all", source: str = "all"):
         "agents_failed": sum(1 for a in agents if a["status"] == "failed"),
         "agents_active": sum(1 for a in agents if a["status"] in {"spawning", "analyzing", "coding"}),
     }
+    from app.browser_scout import is_obscura_available
+
     return {
         "config": cfg,
+        "obscura_installed": is_obscura_available(),
         "models": models,
         "scanner": {
             "auto_enabled": orch.auto_scan_enabled,

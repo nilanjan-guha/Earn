@@ -498,15 +498,18 @@ async def _fetch_github_bounties(client: httpx.AsyncClient, skills: list[str]) -
         gh_headers["Authorization"] = f"Bearer {gh_token}"
 
     queries = [
-        'is:issue is:open is:unlocked ("USDC" OR "USDT") bounty',
-        'is:issue is:open is:unlocked ("ETH" OR "BTC") bounty',
-        'is:issue is:open is:unlocked ("algora.io" OR "opire.dev" OR "polar.sh" OR "issuehunt.io") in:body',
-        'is:issue is:open is:unlocked label:bounty',
+        # Priority crypto & INR direct-payout queries (fresh + recently updated)
+        ('is:issue is:open is:unlocked ("USDC" OR "USDT") bounty', "created", 20),
+        ('is:issue is:open is:unlocked ("ETH" OR "BTC" OR "SOL") bounty', "created", 20),
+        ('is:issue is:open is:unlocked ("USDC" OR "USDT") ("ERC-20" OR "ERC20" OR "Polygon" OR "Solana" OR "BSC")', "updated", 20),
+        ('is:issue is:open is:unlocked ("INR" OR "UPI") bounty', "updated", 15),
+        ('is:issue is:open is:unlocked ("algora.io" OR "opire.dev" OR "polar.sh" OR "issuehunt.io") in:body', "updated", 20),
+        ('is:issue is:open is:unlocked label:bounty ("USDC" OR "USDT" OR "crypto" OR "SOL" OR "ETH" OR "BTC")', "created", 20),
     ]
 
     urls = [
-        f"https://api.github.com/search/issues?q={quote_plus(q)}&sort=updated&order=desc&per_page=15"
-        for q in queries
+        f"https://api.github.com/search/issues?q={quote_plus(q)}&sort={sort_by}&order=desc&per_page={pp}"
+        for q, sort_by, pp in queries
     ]
     responses = await asyncio.gather(
         *[_get_json_etag(client, u, gh_headers) for u in urls],
@@ -594,7 +597,7 @@ async def _fetch_github_bounties(client: httpx.AsyncClient, skills: list[str]) -
 
 async def _fetch_superteam_bounties(client: httpx.AsyncClient, skills: list[str]) -> list[dict[str, Any]]:
     status_code, items, _ = await _get_json_etag(
-        client, "https://earn.superteam.fun/api/listings/?take=20&status=open"
+        client, "https://earn.superteam.fun/api/listings/?take=40&status=open"
     )
     if status_code != 200 or not isinstance(items, list):
         return []
@@ -819,7 +822,10 @@ async def run_bounty_scan(sources: list[str] | None = None) -> dict[str, Any]:
     started = time.perf_counter()
     cfg = get_runtime_config()
     skills = cfg["user_skills"]
-    selected = set(sources or ["github_bounty", "superteam_bounty", "bug_bounty", "devpost_challenge", "rss"])
+    selected = set(
+        sources
+        or ["github_bounty", "superteam_bounty", "bug_bounty", "devpost_challenge", "obscura_bounties", "rss"]
+    )
 
     fetched_total = 0
     newly_added = 0
@@ -840,6 +846,10 @@ async def run_bounty_scan(sources: list[str] | None = None) -> dict[str, Any]:
             tasks.append(("bug_bounty", _fetch_authorized_bug_bounties(client, skills)))
         if "devpost_challenge" in selected:
             tasks.append(("devpost_challenge", _fetch_devpost_challenges(client, skills)))
+        if "obscura_bounties" in selected:
+            from app.browser_scout import fetch_obscura_bounties
+
+            tasks.append(("obscura_bounties", fetch_obscura_bounties(skills)))
         if "rss" in selected:
             for feed in list_custom_feeds():
                 if feed.get("enabled"):
