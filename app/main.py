@@ -19,6 +19,7 @@ from app.agent import (
     generate_invoice_html,
     generate_upi_qr_png,
     prepare_github_pr_branch,
+    reaudit_critic_offline_agents,
     remove_agent_workspace,
     spawn_specialist_agent_for_bounty,
     submit_github_pr,
@@ -231,7 +232,8 @@ async def _trigger_bounty_scan(sources: list[str] | None = None) -> dict[str, An
         res = await run_bounty_scan(sources=sources)
         _backfill_bounty_currencies()
         cleanup_agent_workspaces()
-        await sync_upstream_bounty_statuses(max_checks=8)
+        await reaudit_critic_offline_agents(max_count=2)
+        await sync_upstream_bounty_statuses(max_checks=10)
         await fetch_wallet_tracker(force=False)
         orch.last_scan_at = utc_now()
         orch.last_result = res
@@ -446,6 +448,7 @@ async def get_state(status: str = "all", source: str = "all"):
         "agents_completed": sum(1 for a in agents if a["status"] == "completed"),
         "agents_failed": sum(1 for a in agents if a["status"] == "failed"),
         "agents_active": sum(1 for a in agents if a["status"] in {"spawning", "analyzing", "coding"}),
+        "tracked_prs": sum(1 for a in agents if "/pull/" in str(a.get("pr_compare_url") or "")),
     }
     from app.browser_scout import is_obscura_available
 

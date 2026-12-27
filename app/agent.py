@@ -1816,6 +1816,48 @@ def _submit_pr_direct_sync(agent_id: str, confirm_reviewed: bool = False) -> dic
     }
 
 
+async def reaudit_critic_offline_agents(max_count: int = 2) -> int:
+    """Auto-recover agents stuck on 'Critic check failed' once a live AI provider is reachable."""
+    candidates = [
+        a
+        for a in list_spawned_agents(limit=60)
+        if a.get("status") == "completed" and "Critic check failed" in str(a.get("review_notes") or "")
+    ][:max_count]
+    updated = 0
+    for ag in candidates:
+        ag_id = ag["id"]
+        bounty = get_job(ag["bounty_id"])
+        patch_fp = AGENTS_DIR / ag_id / "solution.patch"
+        if not bounty or not patch_fp.is_file():
+            continue
+        patch_txt = patch_fp.read_text(encoding="utf-8", errors="ignore")
+        if not patch_txt.strip():
+            continue
+        critic = await _run_cross_model_critic(
+            bounty_title=bounty["title"],
+            full_issue=bounty.get("description", ""),
+            patch_or_solution=patch_txt,
+            syntax_report=ag.get("syntax_report", "Static check complete"),
+            primary_provider="abliteration",
+        )
+        if critic["critic_route"] == "error":
+            continue
+        update_spawned_agent(
+            ag_id,
+            {
+                "review_score": critic["score"],
+                "review_notes": f"Re-audited ({critic['critic_route']}): {critic['score']}/100 — {critic['verdict']}",
+            },
+        )
+        log_event(
+            f"Tracker re-audited [{ag_id}] -> Critic {critic['score']}/100 ({critic['critic_route']}).",
+            level="info",
+            source="tracker",
+        )
+        updated += 1
+    return updated
+
+
 async def prepare_github_pr_branch(agent_id: str) -> dict[str, Any]:
     return await asyncio.to_thread(_prepare_pr_branch_sync, agent_id)
 

@@ -295,12 +295,29 @@ def detect_currency_network_and_payout(
             "payout_instructions": f"CHAIN MATCHED (INR -> Direct UPI): {upi}. Open the generated UPI QR/invoice.",
         }
 
+    extra = cfg.get("extra_addresses", {})
+
+    # Check explicit SOL reward in title/budget BEFORE generic body mentions of USDC/Polygon
+    if re.search(r"\b\d+(?:\.\d+)?\s*sol\b", header_blob):
+        sol_addr = extra.get(("SOL", "Solana"))
+        if sol_addr:
+            return {
+                "currency": "SOL",
+                "network": "Solana",
+                "chain_match": "matched",
+                "payout_instructions": f"COINDCX CHAIN MATCHED (SOL on Solana): {sol_addr}. Ready to claim!",
+            }
+        return {
+            "currency": "SOL",
+            "network": "Solana",
+            "chain_match": "mismatch",
+            "payout_instructions": "CHAIN NOTICE (SOL on Solana): Use your CoinDCX SOL (Solana network) deposit address.",
+        }
+
     unsupported_hit = next((label for kw, label in UNSUPPORTED_EVM_CHAINS if kw in blob), "")
     supported_hit = next((label for kw, label in SUPPORTED_EVM_CHAINS if kw in blob), "")
     if source == "superteam_bounty" and not supported_hit:
         unsupported_hit = "Solana"
-
-    extra = cfg.get("extra_addresses", {})
 
     if re.search(r"\busdc\b", blob):
         if unsupported_hit and not supported_hit:

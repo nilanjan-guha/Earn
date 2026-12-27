@@ -8,10 +8,11 @@ from typing import Any
 import httpx
 
 from app.config import get_runtime_config
-from app.db import list_jobs, log_event, record_wallet_balance_and_detect_delta, update_job
+from app.db import list_jobs, list_spawned_agents, log_event, record_wallet_balance_and_detect_delta, update_job
 from app.scanner import compute_winnability
 
 GH_ISSUE_RE = re.compile(r"https?://github\.com/([a-zA-Z0-9._\-]+)/([a-zA-Z0-9._\-]+)/issues/(\d+)")
+GH_PR_RE = re.compile(r"https?://github\.com/([a-zA-Z0-9._\-]+)/([a-zA-Z0-9._\-]+)/pull/(\d+)")
 
 # Official ERC-20 / BEP-20 / Polygon token contract addresses for read-only balanceOf tracking
 TOKEN_CONTRACTS = {
@@ -310,4 +311,41 @@ async def sync_upstream_bounty_statuses(max_checks: int = 12) -> dict[str, Any]:
             level="info",
             source="tracker",
         )
-    return {"checked": checked, "closed_archived": closed_count, "assigned_detected": assigned_count}
+
+    # Track live status of every submitted GitHub PR (OPEN / MERGED / CLOSED)
+    prs_tracked = 0
+    prs_merged = 0
+    submitted_agents = [a for a in list_spawned_agents(limit=80) if GH_PR_RE.match(a.get("pr_compare_url") or "")]
+    if submitted_agents:
+        async with httpx.AsyncClient(timeout=10.0, headers=headers) as client:
+            for ag in submitted_agents[:12]:
+                pm = GH_PR_RE.match(ag.get("pr_compare_url") or "")
+                if not pm:
+                    continue
+                owner, repo, pr_num = pm.group(1), pm.group(2), pm.group(3)
+                try:
+                    pr_r = await client.get(f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_num}")
+                    if pr_r.status_code in {403, 429}:
+                        break
+                    if pr_r.status_code != 200:
+                        continue
+                    pdata = pr_r.json()
+                    prs_tracked += 1
+                    if pdata.get("merged"):
+                        prs_merged += 1
+                        update_job(ag["bounty_id"], {"competition_note": f"PR MERGED (#{pr_num}) — claim payout now!"})
+                        log_event(f"PR MERGED! {owner}/{repo}#{pr_num} — claim payout now!", level="success", source="tracker")
+                    elif pdata.get("state") == "closed":
+                        update_job(ag["bounty_id"], {"competition_note": f"PR #{pr_num} closed without merge"})
+                    else:
+                        update_job(ag["bounty_id"], {"competition_note": f"PR #{pr_num} OPEN — awaiting review"})
+                except Exception:
+                    continue
+
+    return {
+        "checked": checked,
+        "closed_archived": closed_count,
+        "assigned_detected": assigned_count,
+        "prs_tracked": prs_tracked,
+        "prs_merged": prs_merged,
+    }

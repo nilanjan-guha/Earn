@@ -226,6 +226,7 @@ def purge_noise_bounties() -> int:
                   OR LOWER(title) LIKE '%[bounty claim]%'
                   OR LOWER(title) LIKE '% proposal'
                   OR budget_text LIKE '0.0000%'
+                  OR LOWER(TRIM(budget_text)) IN ('0 usd', '0 usdc', '0 usdt', '$0', '0 sol')
               )
             """
         )

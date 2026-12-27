@@ -340,6 +340,7 @@ function render() {
                   <span class="pill green">${esc(b.budget_text || "Paid")}</span>
                   <span class="pill ${winCls}">Win ${winScore}%</span>
                   ${isClaimed ? `<span class="pill rose">CLAIMED</span>` : ""}
+                  ${String(b.competition_note || "").startsWith("PR MERGED") ? `<span class="pill green">PR MERGED</span>` : ""}
                   ${restricted ? `<span class="pill amber">${esc(acc.replace("_", " "))}</span>` : ""}
                   ${ag?.status === "completed" && Array.isArray(ag.files_created) && ag.files_created.includes("solution.patch") && ag.syntax_ok && score >= 70 && !restricted ? `<span class="pill green">SAFE</span>` : ""}
                 </div>
