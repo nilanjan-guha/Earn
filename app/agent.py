@@ -239,16 +239,33 @@ def _sanitize_rel_path(raw: str) -> Path | None:
 def _format_payout_block(bounty: dict[str, Any], cfg: dict[str, Any]) -> str:
     cur = (bounty.get("currency") or "USD").upper()
     chain_match = bounty.get("chain_match") or "check"
-    network = bounty.get("network") or ""
+    network = (bounty.get("network") or "").strip()
+    extra = cfg.get("extra_addresses") or {}
 
     if cur == "INR":
         return f"**Direct UPI (INR):** `{cfg['user_upi_id'] or 'set USER_UPI_ID in .env'}` ({cfg['user_payee_name'] or 'Developer'})"
     if chain_match == "mismatch":
         return (
             f"**⚠️ CHAIN MISMATCH WARNING ({cur} on {network}):**\n"
-            f"Do NOT paste your CoinDCX ERC-20/BSC address! Open CoinDCX → Deposit {cur} → select `{network}` "
-            f"(or use a compatible {network} wallet) and paste that exact network address."
+            f"Do NOT paste your CoinDCX ERC-20/BSC address! Open CoinDCX → Deposit `{cur}` → select `{network}` "
+            f"and paste that exact network address."
         )
+
+    # Exact extra-network match FIRST (Solana, Polygon, TRON TRC-20, Base, Arbitrum) — never leak 0x EVM onto Solana/TRON!
+    extra_addr = extra.get((cur, network))
+    if extra_addr:
+        return (
+            f"**CoinDCX `{cur}` Deposit (`{network}` EXACT MATCH):** `{extra_addr}`\n"
+            f"- Double-check network is **`{network}`** before sending!"
+        )
+
+    # Hard guard: never fall back to an EVM 0x address for non-EVM chains!
+    if network in {"Solana", "TRON TRC-20", "Bitcoin Mainnet", "Bitcoin Lightning"}:
+        return (
+            f"**⚠️ CHAIN WARNING ({cur} on {network}):**\n"
+            f"No matching `{network}` address configured for `{cur}`. Do NOT use an EVM `0x...` address!"
+        )
+
     if cur == "USDC":
         return (
             f"**CoinDCX USDC Deposit (`{network or 'ERC-20 / BSC ONLY'}`):** `{cfg['coindcx_usdc_erc20'] or cfg['coindcx_usdc_bsc']}`\n"
@@ -259,12 +276,17 @@ def _format_payout_block(bounty: dict[str, Any], cfg: dict[str, Any]) -> str:
             f"**CoinDCX USDT Deposit (`{network or 'ERC-20 / BSC ONLY'}`):** `{cfg['coindcx_usdt_erc20'] or cfg['coindcx_usdt_bsc']}`\n"
             "- Confirm Ethereum (`ERC-20`) or BNB Smart Chain (`BEP-20 / BSC`) ONLY."
         )
+    if cur == "SOL":
+        sol_addr = extra.get(("SOL", "Solana"))
+        if sol_addr:
+            return f"**CoinDCX SOL Deposit (`Solana` EXACT MATCH):** `{sol_addr}`\n- Confirm **`Solana`** network ONLY."
+        return "**⚠️ CHAIN WARNING (SOL):** Add `COINDCX_SOL_ADDRESS` in `.env` — never use an EVM `0x...` address!"
     if cur == "ETH":
         return f"**CoinDCX ETH Deposit (`ERC-20 Ethereum Mainnet`):** `{cfg['coindcx_eth_erc20']}`"
     if cur == "BTC":
         return f"**CoinDCX BTC Deposit (`Bitcoin Mainnet`):** `{cfg['coindcx_btc_address']}`"
     return (
-        "**USD Bounty Notice:** Ask sponsor if they can settle in `USDC`/`USDT` (`ERC-20`/`BSC`) to your CoinDCX address, "
+        "**USD Bounty Notice:** Ask sponsor if they can settle in `USDC`/`USDT`/`SOL` to your CoinDCX address, "
         "or configure a USD payout service later."
     )
 

@@ -367,7 +367,7 @@ function render() {
               ? `<button type="button" class="btn sm emerald" data-open-submit="${esc(ag.id)}">Review &amp; Submit PR</button>`
               : ag.repo_cloned
               ? `<button type="button" class="btn sm" disabled title="${esc(ag.review_notes || blockReason)}">Blocked (${esc(blockReason)})</button>`
-              : `<button type="button" class="btn sm primary" data-copy-claim="${esc(ag.id)}">Copy Claim</button>`;
+              : `${href ? `<a class="btn sm primary" href="${esc(href)}" target="_blank" rel="noopener noreferrer">Open Bounty ↗</a>` : ""}<button type="button" class="btn sm" data-copy-claim="${esc(ag.id)}">Copy Claim</button>`;
 
             actionsHtml = `
               <div class="card-actions">
