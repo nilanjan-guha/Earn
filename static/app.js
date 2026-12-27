@@ -3,7 +3,11 @@
 let state = null;
 let toastTimer = null;
 let activeView = "solved";
-let showFullLogs = false;
+let activeTab = "logs";
+let activeLogFilter = "all";
+let bountyQuery = "";
+let logQuery = "";
+let pinLogTop = true;
 const openPatches = new Set();
 const confirmSubmitOpen = new Set();
 
@@ -45,7 +49,7 @@ async function copyText(text, label) {
     await navigator.clipboard.writeText(text);
     toast(`Copied ${label}`);
   } catch {
-    toast(`Copy failed — open item manually`);
+    toast("Copy failed — copy manually");
   }
 }
 
@@ -83,10 +87,13 @@ async function loadInlinePatch(agentId, boxEl) {
   boxEl.textContent = "Loading patch...";
   try {
     const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}/patch`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => ({}));
+      throw new Error(errJson.detail || `HTTP ${res.status}`);
+    }
     boxEl.textContent = await res.text();
   } catch (err) {
-    boxEl.textContent = `Patch error: ${err.message}`;
+    boxEl.textContent = `Patch unavailable: ${err.message}`;
   }
 }
 
@@ -94,7 +101,7 @@ function renderWalletSummary(wt) {
   const el = document.getElementById("wallet-live-summary");
   if (!el) return;
   if (!wt || !wt.updated_at) {
-    el.textContent = "BTC · ETH · BSC · POL · SOL · TRX (click Sync)";
+    el.textContent = "BTC · ETH · BSC · POL · SOL · TRX/USDT (click Sync)";
     return;
   }
   const parts = [];
@@ -107,9 +114,53 @@ function renderWalletSummary(wt) {
   el.textContent = parts.length ? parts.join(" · ") : "RPC sync pending";
 }
 
+function matchesLogFilter(l) {
+  const src = String(l.source || "").toLowerCase();
+  const lvl = String(l.level || "").toLowerCase();
+  const msg = String(l.message || "").toLowerCase();
+
+  if (activeLogFilter === "warn" && !["warn", "error"].includes(lvl)) return false;
+  if (activeLogFilter === "solve" && !["orchestrator", "self_improve", "hexbrain", "preflight", "cleanup", "policy"].includes(src) && !src.startsWith("agent_")) return false;
+  if (activeLogFilter === "scout" && !["scout", "tracker", "obscura", "shield"].includes(src)) return false;
+  if (activeLogFilter === "pr" && !["github_pr", "payout", "upi"].includes(src)) return false;
+
+  if (logQuery) {
+    const q = logQuery.toLowerCase();
+    if (!msg.includes(q) && !src.includes(q) && !lvl.includes(q)) return false;
+  }
+  return true;
+}
+
+function renderLogs(logs) {
+  const listEl = document.getElementById("log-list");
+  if (!listEl) return;
+  const prevScroll = listEl.scrollTop;
+  const all = Array.isArray(logs) ? logs : [];
+  const filtered = all.filter(matchesLogFilter);
+
+  document.getElementById("log-count").textContent = `${filtered.length}/${all.length}`;
+  listEl.innerHTML = filtered.length
+    ? filtered
+        .map((l) => {
+          const ts = String(l.created_at || "").replace("T", " ").slice(11, 19);
+          const lvl = esc(l.level || "info");
+          return `
+            <div class="log-row ${lvl}">
+              <span class="log-ts">${esc(ts)}</span>
+              <span class="log-src" title="${esc(l.source)}">${esc(l.source || "sys")}</span>
+              <span class="log-msg">${esc(l.message)}</span>
+            </div>
+          `;
+        })
+        .join("")
+    : `<div class="panel muted-text">No logs match the current filter.</div>`;
+
+  listEl.scrollTop = pinLogTop ? 0 : prevScroll;
+}
+
 function renderFailedAgents(agents, bountiesById) {
   const failed = (agents || []).filter((a) => a.status === "failed");
-  if (!failed.length) return `<div class="panel muted-text">No failed agents.</div>`;
+  if (!failed.length) return `<div class="panel muted-text">No failed agents right now.</div>`;
   return failed
     .map((ag) => {
       const b = bountiesById[ag.bounty_id];
@@ -121,9 +172,9 @@ function renderFailedAgents(agents, bountiesById) {
             <span class="repo-tag">${esc(String(ag.updated_at || "").replace("T", " ").slice(11, 19))} UTC</span>
           </div>
           <h2 class="card-title">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(ag.bounty_title)} ↗</a>` : esc(ag.bounty_title)}</h2>
-          <div class="warn-line">${esc((ag.error_text || "Error").slice(0, 140))}</div>
+          <div class="warn-line">${esc((ag.error_text || "Error").slice(0, 180))}</div>
           <div class="card-actions">
-            <span class="repo-tag"></span>
+            <span class="repo-tag">${esc(ag.provider_route || "")}</span>
             <button type="button" class="btn sm primary" data-solve-now="${esc(ag.bounty_id)}">Retry</button>
           </div>
         </article>
@@ -134,9 +185,9 @@ function renderFailedAgents(agents, bountiesById) {
 
 function render() {
   if (!state) return;
-  const { config, scanner, counts, bounties, agents, ledger, logs, wallet_tracker, payment_alerts, best_model, model_leaderboard } = state;
+  const { config, scanner, counts, bounties, agents, ledger, logs, wallet_tracker, payment_alerts, best_model, model_leaderboard, strategy_memory, obscura_installed } = state;
 
-  // Payment arrival banner (only shown when real delta detected)
+  // Payment arrival banner
   const alertBanner = document.getElementById("payment-alert-banner");
   const alertText = document.getElementById("payment-alert-text");
   if (alertBanner && alertText) {
@@ -152,7 +203,7 @@ function render() {
     }
   }
 
-  // Top toggles
+  // Top controls & status badges
   const active = scanner.auto_enabled && scanner.auto_spawn_enabled;
   const autoBtn = document.getElementById("btn-autopilot-toggle");
   const autoDot = document.getElementById("autopilot-dot");
@@ -180,32 +231,45 @@ function render() {
 
   const statusChip = document.getElementById("live-status-line");
   if (statusChip) {
-    statusChip.textContent = scanner.solving_batch
-      ? "Solving batch"
-      : scanner.scanning
-      ? "Scanning"
-      : scanner.last_error
-      ? `Err: ${scanner.last_error.slice(0, 42)}`
-      : active
-      ? "Idle"
-      : "Paused";
+    const bits = [];
+    if (scanner.solving_batch) bits.push("Solving batch");
+    else if (scanner.scanning) bits.push("Scanning");
+    else bits.push(active ? `Idle · ${scanner.interval_sec}s` : "Paused");
+    if (scanner.last_scan_at) bits.push(scanner.last_scan_at.replace("T", " ").slice(11, 19) + " UTC");
+    if (scanner.last_error) bits.push(`Err: ${scanner.last_error.slice(0, 36)}`);
+    statusChip.textContent = bits.join(" · ");
+  }
+
+  const badgeEl = document.getElementById("intel-badges");
+  if (badgeEl) {
+    const items = [];
+    if (config.hexbrain_configured) items.push(`<span class="pill violet">HexBrain</span>`);
+    if (obscura_installed) items.push(`<span class="pill blue">Obscura</span>`);
+    items.push(`<span class="pill green">Shield ON</span>`);
+    badgeEl.innerHTML = items.join("");
   }
 
   renderWalletSummary(wallet_tracker);
 
   // KPIs
   document.getElementById("kpi-found").textContent = String(counts.total || 0);
+  document.getElementById("kpi-matched-sub").textContent = `${counts.matched || 0} crypto/INR`;
   document.getElementById("kpi-ready").textContent = String(counts.solved || 0);
+  document.getElementById("kpi-prs-sub").textContent = `${counts.tracked_prs || 0} PRs tracked`;
   document.getElementById("kpi-agents").textContent = `${counts.agents_completed || 0} / ${counts.agents_failed || 0}`;
+  document.getElementById("kpi-active-sub").textContent = `${counts.agents_active || 0} active`;
   document.getElementById("kpi-earned").textContent = `₹${Number(ledger.total_earnings_inr || 0).toLocaleString("en-IN")}`;
+  document.getElementById("best-model-sub").textContent = best_model?.model
+    ? `${best_model.model} (${best_model.avg_score})`
+    : "Model: —";
 
-  // Filter pills
+  // Filter pill labels
   const pillLabels = {
     solved: `Ready (${counts.solved || 0})`,
-    all: `All (${counts.total || 0})`,
     matched: `Crypto/INR (${counts.matched || 0})`,
     working: `Solving (${counts.working || 0})`,
     highwin: "High Win",
+    all: `All (${counts.total || 0})`,
     failed: `Failed (${counts.agents_failed || 0})`,
   };
   document.querySelectorAll(".filter-pill").forEach((pill) => {
@@ -214,7 +278,7 @@ function render() {
     pill.classList.toggle("active", v === activeView);
   });
 
-  // Map best agent per bounty
+  // Agent map
   const agentByBounty = {};
   for (const ag of agents || []) {
     if (!agentByBounty[ag.bounty_id] || (ag.status === "completed" && agentByBounty[ag.bounty_id].status !== "completed")) {
@@ -224,6 +288,7 @@ function render() {
   const bountiesById = {};
   for (const b of bounties || []) bountiesById[b.id] = b;
 
+  // Render bounty feed
   const feed = document.getElementById("approval-feed");
   if (activeView === "failed") {
     feed.innerHTML = renderFailedAgents(agents, bountiesById);
@@ -234,9 +299,20 @@ function render() {
     else if (activeView === "matched") filtered = filtered.filter((b) => b.chain_match === "matched" || b.chain_match === "check");
     else if (activeView === "highwin") filtered = filtered.filter((b) => Number(b.win_score || 0) >= 75);
 
-    const visible = filtered.slice(0, 35);
+    if (bountyQuery) {
+      const q = bountyQuery.toLowerCase();
+      filtered = filtered.filter(
+        (b) =>
+          String(b.title || "").toLowerCase().includes(q) ||
+          String(b.company || "").toLowerCase().includes(q) ||
+          String(b.currency || "").toLowerCase().includes(q) ||
+          String(b.network || "").toLowerCase().includes(q)
+      );
+    }
+
+    const visible = filtered.slice(0, 60);
     if (!visible.length) {
-      feed.innerHTML = `<div class="panel muted-text">No items here. Switch filter or click <strong>Solve 2</strong>.</div>`;
+      feed.innerHTML = `<div class="panel muted-text">No bounties match this filter. Switch tabs or click <strong>Solve 2</strong>.</div>`;
     } else {
       feed.innerHTML = visible
         .map((b) => {
@@ -248,6 +324,7 @@ function render() {
           const winCls = winScore >= 75 ? "green" : winScore >= 55 ? "blue" : "";
           const score = Number(ag?.review_score || 0);
           const isClaimed = String(b.competition_note || "").startsWith("ASSIGNED to @");
+          const isMerged = String(b.competition_note || "").startsWith("PR MERGED");
           const acc = String(b.agent_access || "CHECK_RULES").toUpperCase();
           const restricted = acc === "NO_AI_POLICY" || acc === "HUMAN_ONLY";
           const cardCls =
@@ -260,13 +337,16 @@ function render() {
           const warnBits = [];
           if (b.chain_match === "mismatch") warnBits.push(`Chain mismatch: ${b.network}`);
           if (isClaimed) warnBits.push(b.competition_note);
-          if (restricted) warnBits.push(`${acc.replace("_", " ")} — manual check required`);
-          if (ag && ag.status === "completed" && !ag.syntax_ok) warnBits.push("Syntax / security check failed");
+          if (restricted) warnBits.push(`${acc.replace("_", " ")} — manual review only`);
+          if (ag && ag.status === "completed" && !ag.syntax_ok) warnBits.push(ag.syntax_report || "Syntax / security check failed");
           const warnHtml = warnBits.length ? `<div class="warn-line">${esc(warnBits.join(" · "))}</div>` : "";
 
+          const noteText = ag?.status === "completed" ? String(ag.review_notes || "").slice(0, 210) : "";
+          const metaHtml = noteText ? `<div class="card-meta-note">${esc(noteText)}</div>` : "";
+
           let actionsHtml = "";
-          let patchBoxHtml = "";
           let confirmBoxHtml = "";
+          let patchBoxHtml = "";
           if (ag && ag.status === "completed") {
             const isOpen = openPatches.has(ag.id);
             const isConfirmOpen = confirmSubmitOpen.has(ag.id);
@@ -280,6 +360,7 @@ function render() {
             else if (restricted) blockReason = acc.replace("_", " ");
             else if (String(ag.review_notes || "").includes("Critic check failed")) blockReason = "Critic Offline";
             else if (score < 70) blockReason = `Critic ${score}/100`;
+
             const primaryBtn = alreadySubmitted
               ? `<a class="btn sm violet" href="${esc(prUrl)}" target="_blank" rel="noopener noreferrer">PR Opened ↗</a>`
               : prAllowed
@@ -290,7 +371,7 @@ function render() {
 
             actionsHtml = `
               <div class="card-actions">
-                <span class="repo-tag">${esc(b.company || b.source)} · ${score}/100</span>
+                <span class="repo-tag">${esc(b.company || b.source)} · ${score}/100 · ${esc(ag.provider_route || "AI")}</span>
                 <div class="action-group">
                   ${primaryBtn}
                   <button type="button" class="btn sm" data-toggle-patch="${esc(ag.id)}">${isOpen ? "Hide" : "Patch"}</button>
@@ -303,27 +384,27 @@ function render() {
             `;
             confirmBoxHtml = isConfirmOpen
               ? `
-              <div class="confirm-strip">
-                <span>Submit verified PR to <strong>${esc(b.company || "repo")}</strong> from your GitHub account? (Shield + Secret Scan ON)</span>
-                <div class="action-group">
-                  <button type="button" class="btn sm emerald" data-confirm-submit="${esc(ag.id)}">Confirm &amp; Submit PR</button>
-                  <button type="button" class="btn sm" data-oneclick-pr="${esc(ag.id)}">Open on GitHub</button>
-                  <button type="button" class="btn sm" data-cancel-submit="${esc(ag.id)}">Cancel</button>
+                <div class="confirm-strip">
+                  <span>Submit verified PR to <strong>${esc(b.company || "repo")}</strong> from your GitHub account?</span>
+                  <div class="action-group">
+                    <button type="button" class="btn sm emerald" data-confirm-submit="${esc(ag.id)}">Confirm &amp; Submit PR</button>
+                    <button type="button" class="btn sm" data-oneclick-pr="${esc(ag.id)}">Open on GitHub</button>
+                    <button type="button" class="btn sm" data-cancel-submit="${esc(ag.id)}">Cancel</button>
+                  </div>
                 </div>
-              </div>
-            `
+              `
               : "";
             patchBoxHtml = `<pre id="patch-box-${esc(ag.id)}" class="inline-patch ${isOpen ? "" : "hidden"}">Loading...</pre>`;
           } else if (b.status === "working") {
             actionsHtml = `
               <div class="card-actions">
-                <span class="repo-tag">${esc(b.company || b.source)} · running</span>
+                <span class="repo-tag">${esc(b.company || b.source)} · solving now...</span>
               </div>
             `;
           } else {
             actionsHtml = `
               <div class="card-actions">
-                <span class="repo-tag">${esc(b.company || b.source)}</span>
+                <span class="repo-tag">${esc(b.company || b.source)}${b.competition_note ? " · " + esc(b.competition_note.slice(0, 48)) : ""}</span>
                 <div class="action-group">
                   <button type="button" class="btn sm primary" data-solve-now="${esc(b.id)}">${ag?.status === "failed" ? "Retry" : "Solve"}</button>
                   ${href ? `<a class="btn sm" href="${esc(href)}" target="_blank" rel="noopener noreferrer">Open ↗</a>` : ""}
@@ -340,7 +421,7 @@ function render() {
                   <span class="pill green">${esc(b.budget_text || "Paid")}</span>
                   <span class="pill ${winCls}">Win ${winScore}%</span>
                   ${isClaimed ? `<span class="pill rose">CLAIMED</span>` : ""}
-                  ${String(b.competition_note || "").startsWith("PR MERGED") ? `<span class="pill green">PR MERGED</span>` : ""}
+                  ${isMerged ? `<span class="pill green">PR MERGED</span>` : ""}
                   ${restricted ? `<span class="pill amber">${esc(acc.replace("_", " "))}</span>` : ""}
                   ${ag?.status === "completed" && Array.isArray(ag.files_created) && ag.files_created.includes("solution.patch") && ag.syntax_ok && score >= 70 && !restricted ? `<span class="pill green">SAFE</span>` : ""}
                 </div>
@@ -348,6 +429,7 @@ function render() {
               </div>
               <h2 class="card-title">${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(b.title)} ↗</a>` : esc(b.title)}</h2>
               ${warnHtml}
+              ${metaHtml}
               ${actionsHtml}
               ${confirmBoxHtml}
               ${patchBoxHtml}
@@ -358,13 +440,13 @@ function render() {
     }
   }
 
-  // Re-open active patch viewers
+  // Re-open patch boxes
   openPatches.forEach((agId) => {
     const box = document.getElementById(`patch-box-${agId}`);
     if (box) loadInlinePatch(agId, box);
   });
 
-  // Dynamic handlers
+  // Dynamic listeners
   feed.querySelectorAll("[data-toggle-patch]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const agId = btn.dataset.togglePatch || "";
@@ -409,11 +491,9 @@ function render() {
           method: "POST",
           body: JSON.stringify({ confirm_reviewed: true }),
         });
-        if (res.claim_message) {
-          await navigator.clipboard.writeText(res.claim_message).catch(() => {});
-        }
+        if (res.claim_message) await navigator.clipboard.writeText(res.claim_message).catch(() => {});
         confirmSubmitOpen.delete(agId);
-        toast(`PR submitted directly! Claim message copied.`, 5000);
+        toast("PR submitted directly! Claim message copied.", 5000);
         await refresh();
       } catch (err) {
         toast(`Blocked: ${err.message}`, 5500);
@@ -430,9 +510,7 @@ function render() {
       btn.textContent = "Preparing...";
       try {
         const res = await api(`/api/agents/${encodeURIComponent(agId)}/prepare-pr`, { method: "POST" });
-        if (res.claim_message) {
-          await navigator.clipboard.writeText(res.claim_message).catch(() => {});
-        }
+        if (res.claim_message) await navigator.clipboard.writeText(res.claim_message).catch(() => {});
         confirmSubmitOpen.delete(agId);
         const prHref = safeUrl(res.pr_compare_url);
         if (prHref) window.open(prHref, "_blank", "noopener,noreferrer");
@@ -496,34 +574,53 @@ function render() {
     });
   });
 
-  // Collapsible logs & leaderboard
-  document.getElementById("log-count").textContent = String((logs || []).length);
-  document.getElementById("best-model-line").textContent = best_model?.model
-    ? `Best: ${best_model.provider}/${best_model.model} (${best_model.avg_score}/100)`
-    : "Best: —";
-  const extras = Array.isArray(config.extra_networks) ? config.extra_networks : [];
-  document.getElementById("extra-nets-line").textContent = extras.length ? `Active: ${extras.join(", ")}` : "Active: —";
-
-  document.getElementById("log-list").innerHTML = (logs || [])
-    .slice(0, 40)
-    .map(
-      (l) => `<div class="log-row ${esc(l.level)}">[${esc(l.created_at.replace("T", " ").slice(11, 19))}] ${esc(l.message)}</div>`
-    )
-    .join("");
+  // Right Pane: Logs, Models, Evolution Memory
+  renderLogs(logs);
 
   const lbBox = document.getElementById("leaderboard-box");
   if (lbBox) {
     const lb = model_leaderboard || [];
-    lbBox.innerHTML = lb
-      .map(
-        (m) => `
-        <div class="lb-card">
-          <div class="lb-model">${esc(m.provider)}/${esc(m.model)}</div>
-          <div class="muted-text">${m.avg_score}/100 · ${m.syntax_pass_pct}% syntax · ${m.runs}x</div>
-        </div>
-      `
-      )
-      .join("");
+    lbBox.innerHTML = lb.length
+      ? lb
+          .map(
+            (m) => `
+          <div class="intel-card">
+            <div class="intel-title">
+              <span>${esc(m.provider)}/${esc(m.model)}</span>
+              <span class="pill ${Number(m.avg_score) >= 70 ? "green" : Number(m.avg_score) >= 40 ? "amber" : "rose"}">${m.avg_score}/100</span>
+            </div>
+            <div class="intel-detail">Syntax: ${m.syntax_pass_pct}% · Runs: ${m.runs}x · Avg: ${(Number(m.avg_latency_ms || 0) / 1000).toFixed(1)}s</div>
+          </div>
+        `
+          )
+          .join("")
+      : `<div class="panel muted-text">No model telemetry recorded yet.</div>`;
+  }
+
+  const extras = Array.isArray(config.extra_networks) ? config.extra_networks : [];
+  document.getElementById("extra-nets-line").textContent = extras.length
+    ? `Active extra payout rails: ${extras.join(", ")}`
+    : "No extra payout rails configured.";
+
+  const memBox = document.getElementById("memory-box");
+  if (memBox) {
+    const mem = strategy_memory || [];
+    memBox.innerHTML = mem.length
+      ? mem
+          .map(
+            (s) => `
+          <div class="intel-card">
+            <div class="intel-title">
+              <span>${esc(s.archetype)} · ${esc(s.repo_lang)}</span>
+              <span class="pill ${Number(s.best_score) >= 75 ? "green" : "amber"}">Best ${s.best_score}/100</span>
+            </div>
+            <div class="intel-detail">Winner: <strong>${esc(s.best_provider)}/${esc(s.best_model)}</strong> · Avg ${s.avg_score}/100 · ${s.runs} run(s)</div>
+            ${s.last_lesson ? `<div class="lesson-line">Lesson: ${esc(s.last_lesson)}</div>` : ""}
+          </div>
+        `
+          )
+          .join("")
+      : `<div class="panel muted-text">Evolved playbooks appear after the first completed run.</div>`;
   }
 }
 
@@ -541,6 +638,7 @@ async function refresh() {
   }
 }
 
+// Static bindings
 document.querySelectorAll(".filter-pill").forEach((pill) => {
   pill.addEventListener("click", () => {
     activeView = pill.dataset.view || "solved";
@@ -548,9 +646,48 @@ document.querySelectorAll(".filter-pill").forEach((pill) => {
   });
 });
 
-document.getElementById("btn-toggle-logs")?.addEventListener("click", () => {
-  showFullLogs = !showFullLogs;
-  document.getElementById("full-log-panel")?.classList.toggle("hidden", !showFullLogs);
+document.querySelectorAll(".tab-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    activeTab = btn.dataset.tab || "logs";
+    document.querySelectorAll(".tab-btn").forEach((b) => {
+      const on = b.dataset.tab === activeTab;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    document.getElementById("panel-logs")?.classList.toggle("hidden", activeTab !== "logs");
+    document.getElementById("panel-models")?.classList.toggle("hidden", activeTab !== "models");
+    document.getElementById("panel-memory")?.classList.toggle("hidden", activeTab !== "memory");
+  });
+});
+
+document.querySelectorAll(".log-chip").forEach((chip) => {
+  chip.addEventListener("click", () => {
+    activeLogFilter = chip.dataset.logfilter || "all";
+    document.querySelectorAll(".log-chip").forEach((c) => c.classList.toggle("active", c.dataset.logfilter === activeLogFilter));
+    renderLogs(state?.logs || []);
+  });
+});
+
+document.getElementById("bounty-search")?.addEventListener("input", (e) => {
+  bountyQuery = String(e.target.value || "").trim();
+  render();
+});
+
+document.getElementById("log-search")?.addEventListener("input", (e) => {
+  logQuery = String(e.target.value || "").trim();
+  renderLogs(state?.logs || []);
+});
+
+document.getElementById("btn-autoscroll")?.addEventListener("click", (e) => {
+  pinLogTop = !pinLogTop;
+  e.currentTarget.classList.toggle("active-toggle", pinLogTop);
+  e.currentTarget.textContent = pinLogTop ? "Pin Top" : "Free Scroll";
+});
+
+document.getElementById("btn-copy-logs")?.addEventListener("click", () => {
+  const rows = (state?.logs || []).filter(matchesLogFilter);
+  const txt = rows.map((l) => `[${l.created_at}] [${l.level}] [${l.source}] ${l.message}`).join("\n");
+  copyText(txt, `${rows.length} log line(s)`);
 });
 
 document.getElementById("btn-copy-upi")?.addEventListener("click", () => copyText(state?.config?.user_upi_id || "", "UPI"));
@@ -577,7 +714,7 @@ document.getElementById("btn-autofork-toggle")?.addEventListener("click", async 
 
 document.getElementById("btn-next-batch")?.addEventListener("click", async () => {
   await api("/api/autopilot/run-batch", { method: "POST" });
-  toast("Solving next 2...");
+  toast("Solving next 2 crypto/INR bounties...");
   await refresh();
 });
 
@@ -592,7 +729,7 @@ document.getElementById("btn-sync-tracker")?.addEventListener("click", async (e)
   btn.textContent = "Syncing...";
   try {
     const res = await api("/api/tracker/sync", { method: "POST" });
-    toast(`Synced ${res.upstream.checked} · ${res.upstream.closed_archived} closed · ${res.upstream.assigned_detected || 0} claimed`);
+    toast(`Synced ${res.upstream.checked} · ${res.upstream.closed_archived} closed · ${res.upstream.prs_tracked || 0} PRs`);
     await refresh();
   } catch (err) {
     toast(`Sync error: ${err.message}`);
@@ -609,4 +746,4 @@ document.getElementById("btn-stop-server")?.addEventListener("click", async () =
 });
 
 refresh();
-setInterval(refresh, 8000);
+setInterval(refresh, 5000);
