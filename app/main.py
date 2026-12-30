@@ -262,10 +262,17 @@ async def _run_autopilot_solve_batch(max_count: int = 2) -> int:
                 return False
             if "solizardking/crust" in str(b.get("company") or "").lower() and "activated for you" not in comp_low:
                 return False
-            if int(b.get("retry_count") or 0) >= 2:
+            if int(b.get("retry_count") or 0) >= 3:
                 return False
             existing = get_agents_for_bounty(b["id"])
-            if any(a["status"] in {"spawning", "analyzing", "coding", "completed"} for a in existing):
+            # Block ONLY if an agent is actively running right now, already has a submitted PR, or already scored >=70!
+            # Allows Auto-Upgrader / retries on low-score (<70) bounties to re-solve with a stronger model!
+            if any(
+                a["status"] in {"spawning", "analyzing", "coding"}
+                or "/pull/" in str(a.get("pr_compare_url") or "")
+                or (a["status"] == "completed" and int(a.get("review_score") or 0) >= 70)
+                for a in existing
+            ):
                 return False
             return True
 
@@ -495,23 +502,37 @@ async def _trigger_bounty_scan(sources: list[str] | None = None) -> dict[str, An
 
 async def _continuous_solver_loop() -> None:
     """
-    Dedicated Overnight Code-Sniper Worker Loop:
-    Continuously verifies & solves batches of 3 uncontested, priced coding bounties nonstop
-    (15s breather between batches) so Autopilot builds a deep pipeline of merge-ready PRs overnight!
+    Nonstop Continuous Code-Sniper Worker Loop:
+    - Never sits idle at 0 Solving while work exists or fresh pages remain!
+    - Continuously verifies unchecked code bounties -> solves 2 staggered workers -> auto-submits PRs -> repeats in 8s!
+    - Whenever the current eligible queue hits 0, immediately triggers a deep-page scan to pull fresh uncontested bounties!
     """
-    await asyncio.sleep(10.0)
+    await asyncio.sleep(6.0)
+    empty_cycles = 0
     while True:
         try:
             if orch.auto_spawn_enabled and not orch.solving_batch and not orch.scanning:
-                await verify_batch_legitimacy(max_checks=10)
+                await verify_batch_legitimacy(max_checks=12)
                 solved = await _run_autopilot_solve_batch(max_count=2)
                 if solved > 0:
+                    empty_cycles = 0
                     await _autonomous_post_sync_actions({})
-                    await asyncio.sleep(15.0)
+                    await asyncio.sleep(8.0)
+                    continue
+                # Queue ran dry -> immediately trigger a deep-page scan to hunt fresh bounties!
+                empty_cycles += 1
+                if orch.auto_scan_enabled:
+                    log_event(
+                        f"Solver queue hit 0 — triggering deep-page scout scan #{empty_cycles} immediately for fresh code bounties...",
+                        level="info",
+                        source="autopilot",
+                    )
+                    await _trigger_bounty_scan()
+                    await asyncio.sleep(10.0)
                     continue
         except Exception as exc:
             log_event(f"Continuous solver loop note: {exc}", level="warn", source="autopilot")
-        await asyncio.sleep(45.0)
+        await asyncio.sleep(20.0)
 
 
 async def _background_scout_loop() -> None:

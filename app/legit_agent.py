@@ -401,7 +401,11 @@ async def verify_batch_legitimacy(max_checks: int = 12) -> dict[str, int]:
         and b.get("chain_match") in {"matched", "check", "usd_inr_rail"}
         and (
             b.get("legit_status", "UNCHECKED") == "UNCHECKED"
-            or (b.get("source") in {"bountyhub_bounty", "opire_bounty"} and "PRs" not in str(b.get("legit_reason") or ""))
+            or (
+                b.get("source") in {"bountyhub_bounty", "opire_bounty"}
+                and b.get("legit_status") == "LEGIT_ESCROWED"
+                and "PRs" not in str(b.get("legit_reason") or "")
+            )
         )
     ]
     queued_code.sort(key=lambda b: (-int(b.get("win_score") or 0), -float(b.get("estimated_inr") or 0)))

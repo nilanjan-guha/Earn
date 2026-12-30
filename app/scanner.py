@@ -37,6 +37,7 @@ TRAP_REPO_TOKENS = (
     "relayhop",
     "claudeearnself",
     "bountyscout",
+    "bounty-scout",
     "bounty-bot",
     "alfrexo95",
     "floky-board",
@@ -301,6 +302,7 @@ NOISE_TITLE_PATTERNS = (
     "payout record",
     "missing payout",
     "did not receive payout",
+    "not yet received",
     "grant payout record",
     "what's the status",
     "whats the status",
@@ -310,6 +312,7 @@ NOISE_TITLE_PATTERNS = (
     "实战",
     "教程",
     "扫荡",
+    "简报",
     "how to earn",
     "register for",
     "hackathon",
@@ -659,34 +662,42 @@ async def _fetch_github_bounties(client: httpx.AsyncClient, skills: list[str]) -
 
     gh_headers: dict[str, str] = {"Accept": "application/vnd.github+json", **get_github_auth_header()}
 
-    # Core high-ROI ZERO-COMPETITION code-PR queries (`comments:0..3 no:assignee` catches uncontested bounties first!)
+    # Core high-ROI ZERO-COMPETITION code-PR queries + multi-page deep crawl (`page=1..3` rotates every scan!)
     core_queries = [
-        ('is:issue is:open is:unlocked comments:0..3 no:assignee label:bounty USDC', "created", 20),
-        ('is:issue is:open is:unlocked comments:0..3 no:assignee USDC bounty', "created", 20),
-        ('is:issue is:open is:unlocked comments:0..3 no:assignee label:bounty language:typescript', "created", 15),
-        ('is:issue is:open is:unlocked comments:0..3 no:assignee label:bounty language:python', "created", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee label:bounty USDC', "created", 20),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee USDC bounty', "created", 20),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee label:bounty language:typescript', "updated", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee label:bounty language:python', "updated", 15),
         ('is:issue is:open is:unlocked "opire.dev" in:body', "updated", 15),
     ]
     rotating_queries = [
-        ('is:issue is:open is:unlocked comments:0..3 no:assignee label:bounty language:go', "created", 15),
-        ('is:issue is:open is:unlocked comments:0..3 no:assignee label:bounty language:rust', "created", 15),
-        ('is:issue is:open is:unlocked comments:0..3 no:assignee label:bounty language:javascript', "created", 15),
-        ('is:issue is:open is:unlocked comments:0..3 no:assignee label:bounty language:solidity', "created", 15),
-        ('is:issue is:open is:unlocked comments:0..3 no:assignee "SOL" bounty', "created", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee label:"💰 bounty"', "updated", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee label:bounty label:bug', "updated", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee label:bounty label:"good first issue"', "updated", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee "bounty" "usdc" in:title', "created", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee "bounty" "usd" in:title', "created", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee "reward" "usdc" in:body', "created", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee "paid bounty" in:body', "updated", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee label:bounty language:go', "updated", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee label:bounty language:rust', "updated", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee label:bounty language:javascript', "updated", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee label:bounty language:solidity', "updated", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee "SOL" bounty', "created", 15),
         ('is:issue is:open is:unlocked "INR" bounty', "updated", 15),
         ('is:issue is:open is:unlocked "issuehunt.io" in:body', "updated", 15),
-        ('is:issue is:open is:unlocked comments:0..3 no:assignee USDT bounty', "created", 15),
-        ('is:issue is:open is:unlocked comments:0..3 no:assignee Base USDC bounty', "created", 15),
-        ('is:issue is:open is:unlocked comments:0..3 no:assignee Arbitrum USDC bounty', "created", 15),
-        ('is:issue is:open is:unlocked comments:0..3 no:assignee Polygon USDC bounty', "created", 15),
-        ('is:issue is:open is:unlocked comments:0..3 no:assignee "ETH" bounty', "created", 15),
-        ('is:issue is:open is:unlocked comments:0..3 no:assignee "BTC" bounty', "created", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee USDT bounty', "created", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee Base USDC bounty', "created", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee Arbitrum USDC bounty', "created", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee Polygon USDC bounty', "created", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee "ETH" bounty', "created", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee "BTC" bounty', "created", 15),
         ('is:issue is:open is:unlocked "UPI" bounty', "updated", 15),
-        ('is:issue is:open is:unlocked comments:0..3 no:assignee escrowed USDC', "created", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee escrowed USDC', "created", 15),
         ('is:issue is:open is:unlocked "bountyhub.dev" in:body', "updated", 15),
         ('is:issue is:open is:unlocked "polar.sh" in:body bounty', "updated", 15),
-        ('is:issue is:open is:unlocked comments:0..3 no:assignee Solana bounty', "created", 15),
+        ('is:issue is:open is:unlocked comments:0..4 no:assignee Solana bounty', "created", 15),
     ]
+    gh_page = (_gh_scan_cycle % 3) + 1
     rot_start = (_gh_scan_cycle * 4) % len(rotating_queries)
     _gh_scan_cycle += 1
     try:
@@ -697,7 +708,7 @@ async def _fetch_github_bounties(client: httpx.AsyncClient, skills: list[str]) -
     queries = core_queries + picked_rot
 
     urls = [
-        f"https://api.github.com/search/issues?q={quote_plus(q)}&sort={sort_by}&order=desc&per_page={pp}"
+        f"https://api.github.com/search/issues?q={quote_plus(q)}&sort={sort_by}&order=desc&per_page={pp}&page={gh_page}"
         for q, sort_by, pp in queries
     ]
     # Stagger into mini-batches of 3 with brief pacing to avoid GitHub secondary abuse rate limits
