@@ -81,12 +81,23 @@ def _git_safe(
     timeout: int = 20,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run git with hooks, fsmonitor, symlinks, ext/file protocols, and recursive submodules disabled."""
+    """Run git safely inside an isolated agent repo — NEVER traverses up into the parent Earn repository."""
+    proc_env = dict(env if env is not None else os.environ)
+    proc_env["GIT_CEILING_DIRECTORIES"] = str(AGENTS_DIR.resolve())
+    subcmd = (git_args[0] if git_args else "").lower()
+    if repo_dir is not None and subcmd not in {"clone", "init"}:
+        if not (repo_dir / ".git").exists():
+            return subprocess.CompletedProcess(
+                args=["git", *git_args],
+                returncode=128,
+                stdout="",
+                stderr=f"Refused git {subcmd}: {repo_dir} is not an initialized git repository.",
+            )
     cmd = ["git", *SAFE_GIT_FLAGS]
     if repo_dir is not None:
         cmd.extend(["-C", str(repo_dir)])
     cmd.extend(git_args)
-    return _run_utf8(cmd, timeout=timeout, env=env)
+    return _run_utf8(cmd, timeout=timeout, env=proc_env)
 TEXT_EXTS = {
     ".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".kt", ".c", ".cpp", ".h", ".cs",
     ".rb", ".php", ".swift", ".sol", ".html", ".css", ".scss", ".json", ".yaml", ".yml", ".toml",
