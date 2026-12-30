@@ -3150,3 +3150,107 @@ async def auto_nudge_stale_pr(bounty_id: str, pr_url: str) -> dict[str, Any]:
     record_daily_action("auto_pr_nudge", bounty_id, clean_url)
     log_event(f"Sent polite 1-time follow-up on stale open PR: {clean_url}", level="info", source="github_pr")
     return {"nudged": True, "pr_url": clean_url}
+
+
+async def auto_cleanup_finished_forks(max_deletes: int = 3) -> dict[str, Any]:
+    """
+    Safe Auto-Fork Cleaner:
+    Automatically deletes unneeded bot-created GitHub forks ONLY when ALL 5 ironclad safety gates pass:
+    1) Repository is strictly a FORK (`fork == True`) owned by the authenticated `gh` user (NEVER touches personal repos!)
+    2) Bounty is finished (`status in {'paid', 'closed_upstream'}` OR `pr_review_status == 'CLOSED'`)
+    3) Live GitHub check confirms ZERO open PRs from our user on the upstream repo
+    4) Fork was NOT already deleted/recorded
+    5) Gracefully logs if `gh` CLI needs 1-time `delete_repo` scope (`gh auth refresh -h github.com -s delete_repo`)
+    """
+    from app.config import get_github_auth_header
+
+    headers = {"User-Agent": "EarnForkCleaner/1.0", "Accept": "application/vnd.github+json", **get_github_auth_header()}
+    if "Authorization" not in headers:
+        return {"deleted": 0, "skipped": 0, "reason": "GitHub auth not configured"}
+
+    deleted = 0
+    skipped = 0
+    needs_scope = False
+
+    async with httpx.AsyncClient(timeout=10.0, headers=headers) as client:
+        me = await client.get("https://api.github.com/user")
+        if me.status_code != 200:
+            return {"deleted": 0, "skipped": 0, "reason": "Could not resolve GitHub user"}
+        gh_user = str(me.json().get("login") or "").strip()
+        if not gh_user:
+            return {"deleted": 0, "skipped": 0, "reason": "Missing GitHub login"}
+
+        # Inspect finished/closed/paid bounties that have a tracked GitHub repo
+        from app.db import list_jobs as _list_jobs
+
+        raw_finished = (
+            _list_jobs(status="paid", source="all", limit=150)
+            + _list_jobs(status="closed_upstream", source="all", limit=150)
+            + [
+                b
+                for b in _list_jobs(status="all", source="all", limit=200)
+                if str(b.get("pr_review_status") or "").upper() == "CLOSED"
+            ]
+        )
+        finished_jobs = [b for b in raw_finished if GH_ISSUE_RE.match(str(b.get("url") or ""))]
+
+        checked_upstreams: set[str] = set()
+        for b in finished_jobs:
+            if deleted >= max_deletes:
+                break
+            gm = GH_ISSUE_RE.match(str(b.get("url") or ""))
+            if not gm:
+                continue
+            up_owner, up_repo = gm.group(1), gm.group(2)
+            up_slug = f"{up_owner}/{up_repo}".lower()
+            if up_slug in checked_upstreams or has_recorded_action("auto_fork_delete", up_slug):
+                continue
+            checked_upstreams.add(up_slug)
+
+            # Gate 3: Confirm ZERO open PRs from our user on upstream repo!
+            q = f"is:pr is:open author:{gh_user} repo:{up_owner}/{up_repo}"
+            sr = await client.get(f"https://api.github.com/search/issues?q={quote(q)}&per_page=1")
+            if sr.status_code != 200 or int(sr.json().get("total_count") or 0) > 0:
+                skipped += 1
+                continue
+
+            # Find our exact fork of this upstream repo (never guesses personal repo names!)
+            fork_name = await asyncio.to_thread(_find_existing_fork_name_sync, gh_user, f"{up_owner}/{up_repo}")
+            if not fork_name:
+                continue
+
+            # Gate 1: Verify repo is strictly a FORK of this exact upstream before deleting
+            fr = await client.get(f"https://api.github.com/repos/{gh_user}/{fork_name}")
+            if fr.status_code != 200:
+                continue
+            fdata = fr.json() or {}
+            parent_full = str(((fdata.get("parent") or {}).get("full_name")) or "").lower()
+            if not fdata.get("fork") or parent_full != up_slug:
+                skipped += 1
+                continue
+
+            # Delete unneeded finished fork cleanly via `gh repo delete`
+            dr = await asyncio.to_thread(_run_utf8, ["gh", "repo", "delete", f"{gh_user}/{fork_name}", "--yes"], 20)
+            out = ((dr.stdout or "") + "\n" + (dr.stderr or "")).strip()
+            if dr.returncode == 0:
+                deleted += 1
+                record_daily_action("auto_fork_delete", up_slug, f"Deleted {gh_user}/{fork_name}")
+                log_event(
+                    f"Auto-cleaned unneeded finished fork: {gh_user}/{fork_name} (0 open PRs, bounty finished).",
+                    level="info",
+                    source="cleanup",
+                )
+            elif "delete_repo" in out.lower() or "403" in out:
+                needs_scope = True
+                if not has_recorded_action("fork_scope_hint", "delete_repo"):
+                    record_daily_action("fork_scope_hint", "delete_repo", "hint")
+                    log_event(
+                        "Auto-Fork Cleanup needs 1-time GitHub scope: run `gh auth refresh -h github.com -s delete_repo` in terminal.",
+                        level="warn",
+                        source="cleanup",
+                    )
+                break
+            else:
+                skipped += 1
+
+    return {"deleted": deleted, "skipped": skipped, "needs_scope": needs_scope}

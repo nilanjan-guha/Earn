@@ -662,6 +662,68 @@ def test_ruff_fatal_verifier_and_fuzzy_indentation_replace(tmp_path: Path):
     assert "return x + 10" in out
 
 
+def test_auto_cleanup_finished_forks_safety_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_fork_clean.db")
+    db.init_db()
+
+    db.upsert_discovered_job(
+        {
+            "id": "gh_closed_1",
+            "source": "github_bounty",
+            "title": "Old closed bounty",
+            "company": "org/old-repo",
+            "url": "https://github.com/org/old-repo/issues/1",
+            "budget_text": "20 USDC",
+            "currency": "USDC",
+            "chain_match": "matched",
+        }
+    )
+    db.update_job("gh_closed_1", {"status": "closed_upstream", "pr_review_status": "CLOSED"})
+
+    class _FakeResp:
+        def __init__(self, code: int, data: dict):
+            self.status_code = code
+            self._data = data
+
+        def json(self):
+            return self._data
+
+    class _FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url: str):
+            if url.endswith("/user"):
+                return _FakeResp(200, {"login": "nilanjan-guha"})
+            if "/search/issues?" in url:
+                return _FakeResp(200, {"total_count": 0})
+            if url.endswith("/repos/nilanjan-guha/old-repo"):
+                return _FakeResp(200, {"fork": True, "parent": {"full_name": "org/old-repo"}})
+            return _FakeResp(404, {})
+
+    class _FakeRun:
+        returncode = 0
+        stdout = "Deleted"
+        stderr = ""
+
+    with patch("app.config.get_github_auth_header", return_value={"Authorization": "Bearer test"}), \
+         patch("app.agent.httpx.AsyncClient", _FakeClient), \
+         patch("app.agent._find_existing_fork_name_sync", return_value="old-repo"), \
+         patch("app.agent._run_utf8", return_value=_FakeRun()) as mock_del:
+        res = asyncio.run(agent.auto_cleanup_finished_forks(max_deletes=2))
+
+    assert res["deleted"] == 1
+    assert mock_del.called
+    assert db.has_recorded_action("auto_fork_delete", "org/old-repo") is True
+
+
+
 
 
 

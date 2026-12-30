@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from app.agent import (
     auto_claim_issue_if_eligible,
     auto_claim_merged_pr_payout,
+    auto_cleanup_finished_forks,
     auto_maintain_open_pr,
     auto_nudge_stale_pr,
     auto_rebase_conflicting_pr,
@@ -407,6 +408,12 @@ async def _autonomous_post_sync_actions(upstream_res: dict[str, Any]) -> None:
                 await auto_nudge_stale_pr(item["bounty_id"], item["pr_url"])
             except Exception as exc:
                 log_event(f"Stale PR nudge skipped for {item.get('pr_url')}: {exc}", level="info", source="github_pr")
+
+        # 2d. Auto-delete unneeded forks of finished/closed/paid bounties (strictly 0 open PRs & fork-only!)
+        try:
+            await auto_cleanup_finished_forks(max_deletes=2)
+        except Exception as exc:
+            log_event(f"Auto-fork cleanup note: {exc}", level="info", source="cleanup")
 
     # 3. Ready-Patch Sweeper: auto-submit any already-verified ready patch passing all 10 gates
     if orch.auto_submit_pr_enabled:
