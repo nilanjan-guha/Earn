@@ -4,7 +4,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Earn Autopilot — Bounty Command Center</title>
+  <title>Earn Autopilot — Autonomous Crypto &amp; INR Bounty Engine</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 
@@ -21,15 +21,21 @@
       </div>
     </div>
     <div class="top-controls">
-      <button id="btn-autopilot-toggle" type="button" class="pill green clickable" title="Toggle auto-scan &amp; auto-solver">
+      <button id="btn-autopilot-toggle" type="button" class="pill green clickable" title="Toggle autonomous 24/7 scanning and solving">
         <span id="autopilot-dot" class="dot pulse"></span>
         <span id="autopilot-text">Auto ON</span>
       </button>
-      <button id="btn-autofork-toggle" type="button" class="pill clickable" title="Auto-push verified >=85 patches to your own fork only">
-        <span id="autofork-text">Auto-Fork: OFF</span>
+      <button id="btn-autopr-toggle" type="button" class="pill violet clickable" title="10-gate autonomous PR submission (Critic >= 85, legit verified, daily cap)">
+        <span id="autopr-text">Auto-PR: ON</span>
       </button>
-      <button id="btn-next-batch" type="button" class="btn primary sm">Solve 2</button>
-      <button id="btn-sync-tracker" type="button" class="btn sm">Sync</button>
+      <button id="btn-autoclaim-toggle" type="button" class="pill clickable" title="Auto-post /attempt or /try on eligible escrowed GitHub issues">
+        <span id="autoclaim-text">Auto-Claim: OFF</span>
+      </button>
+      <button id="btn-scan-now" type="button" class="btn sm">Scan All</button>
+      <button id="btn-next-batch" type="button" class="btn primary sm">Solve 3</button>
+      <button id="btn-sync-tracker" type="button" class="btn sm">Sync 8-Chain</button>
+      <button id="btn-notify-toggle" type="button" class="btn sm" title="Enable desktop popup notifications when your 1 click is needed">🔔 Alerts</button>
+      <button id="btn-open-settings" type="button" class="btn sm">Settings</button>
       <button id="btn-stop-server" type="button" class="btn rose sm">Stop</button>
     </div>
   </header>
@@ -41,45 +47,49 @@
       <button id="btn-dismiss-alerts" type="button" class="btn emerald sm">Dismiss</button>
     </div>
 
-    <section class="stats-bar">
-      <div class="kpi-card">
-        <div class="kpi-label">Open Bounties</div>
-        <div class="kpi-row">
-          <span id="kpi-found" class="kpi-value">0</span>
-          <span id="kpi-matched-sub" class="kpi-sub">0 crypto/INR</span>
-        </div>
-      </div>
+    <section id="human-action-center" class="action-center calm" aria-label="Manual clicks needed from you"></section>
+
+    <section class="stats-bar" aria-label="Verified real earnings and pipeline">
       <div class="kpi-card highlight">
-        <div class="kpi-label">Ready Patches</div>
-        <div class="kpi-row">
-          <span id="kpi-ready" class="kpi-value">0</span>
-          <span id="kpi-prs-sub" class="kpi-sub">0 PRs tracked</span>
-        </div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Agents (Done / Fail)</div>
-        <div class="kpi-row">
-          <span id="kpi-agents" class="kpi-value">0 / 0</span>
-          <span id="kpi-active-sub" class="kpi-sub">0 active</span>
-        </div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Confirmed Earned</div>
+        <div class="kpi-label">Verified Real Earned</div>
         <div class="kpi-row">
           <span id="kpi-earned" class="kpi-value earnings">₹0</span>
-          <span id="best-model-sub" class="kpi-sub">Model: —</span>
+          <span id="kpi-earned-split" class="kpi-sub">On-Chain ₹0 · UPI ₹0</span>
+        </div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Live 8-Chain Balance</div>
+        <div class="kpi-row">
+          <span id="kpi-onchain-live" class="kpi-value">₹0</span>
+          <span id="kpi-chains-sub" class="kpi-sub">0/8 chains synced</span>
+        </div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Active PRs &amp; Ready</div>
+        <div class="kpi-row">
+          <span id="kpi-ready" class="kpi-value">0</span>
+          <span id="kpi-prs-sub" class="kpi-sub">0 PRs live · ₹0 pipeline</span>
+        </div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Live Crypto &amp; INR Feed</div>
+        <div class="kpi-row">
+          <span id="kpi-found" class="kpi-value">0</span>
+          <span id="kpi-matched-sub" class="kpi-sub">0 INR · 0 Crypto</span>
         </div>
       </div>
       <div class="wallet-card">
         <div class="wallet-top">
-          <span class="kpi-label">6-Chain Live Tracker</span>
+          <span class="kpi-label">8-Chain Deposit Tracker (Receive-Only)</span>
           <div class="wallet-actions">
             <button id="btn-copy-upi" type="button" class="btn xs">UPI</button>
             <button id="btn-copy-evm" type="button" class="btn xs">EVM</button>
+            <button id="btn-copy-sol" type="button" class="btn xs">SOL</button>
             <button id="btn-copy-btc" type="button" class="btn xs">BTC</button>
+            <button id="btn-copy-trx" type="button" class="btn xs">TRX</button>
           </div>
         </div>
-        <div id="wallet-live-summary" class="wallet-balances">Syncing RPCs...</div>
+        <div id="wallet-live-summary" class="wallet-balances">Syncing 8 chains + live CoinDCX INR ticker...</div>
       </div>
     </section>
 
@@ -87,37 +97,63 @@
       <section class="pane pane-bounties" aria-label="Bounty queue">
         <div class="pane-head">
           <nav class="filter-bar" aria-label="Filter bounties">
-            <button type="button" class="filter-pill active" data-view="solved">Claimable</button>
-            <button type="button" class="filter-pill" data-view="matched">Crypto / INR</button>
+            <button type="button" class="filter-pill active" data-view="solved">Claimable &amp; PRs</button>
+            <button type="button" class="filter-pill" data-view="inr">INR Cash</button>
+            <button type="button" class="filter-pill" data-view="usd_inr">USD→INR</button>
+            <button type="button" class="filter-pill" data-view="matched">Crypto</button>
             <button type="button" class="filter-pill" data-view="working">Solving</button>
             <button type="button" class="filter-pill" data-view="highwin">High Win</button>
             <button type="button" class="filter-pill" data-view="all">All</button>
             <button type="button" class="filter-pill" data-view="failed">Hidden</button>
           </nav>
-          <div class="search-wrap">
-            <label for="bounty-search" class="sr-only">Filter bounties</label>
-            <input id="bounty-search" type="search" class="search-input" placeholder="Search repo, title, token..." />
+          <div class="filter-tools">
+            <label for="source-filter" class="sr-only">Filter by bounty source</label>
+            <select id="source-filter" class="source-select">
+              <option value="all">All Sources</option>
+              <option value="bountyhub_bounty">BountyHub Escrowed</option>
+              <option value="algora_bounty">Algora Escrowed</option>
+              <option value="opire_bounty">Opire Escrowed</option>
+              <option value="github_bounty">GitHub Crypto/INR/USD</option>
+              <option value="poidh_bounty">POIDH On-Chain ETH</option>
+              <option value="unstop_inr">Unstop Online INR</option>
+              <option value="devfolio_online">Devfolio Online</option>
+              <option value="superteam_bounty">Superteam Bounties</option>
+              <option value="superteam_grant">Superteam Grants</option>
+              <option value="immunefi_bounty">Immunefi Web3</option>
+              <option value="cantina_bounty">Cantina Web3</option>
+              <option value="sherlock_contest">Sherlock Audits</option>
+              <option value="custom">Custom / RSS</option>
+            </select>
+            <div class="search-wrap">
+              <label for="bounty-search" class="sr-only">Filter bounties</label>
+              <input id="bounty-search" type="search" class="search-input" placeholder="Search repo, token, INR..." />
+            </div>
           </div>
         </div>
         <div id="approval-feed" class="approval-feed scroll-pane">
-          <div class="panel muted-text">Loading live bounties...</div>
+          <div class="panel muted-text">Loading live Crypto &amp; INR bounties...</div>
         </div>
       </section>
 
-      <aside class="pane pane-intel" aria-label="Live logs and intelligence">
+      <aside class="pane pane-intel" aria-label="Verified earnings, logs, and intelligence">
         <div class="pane-head">
           <div class="tab-bar" role="tablist">
-            <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="logs">Live Log (<span id="log-count">0</span>)</button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="models">Models</button>
+            <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="earnings">Earnings &amp; PRs</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="logs">Live Log (<span id="log-count">0</span>)</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="models">Sources &amp; AI</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="memory">Evolution</button>
           </div>
-          <div class="log-tools">
+          <div id="log-tools-wrap" class="log-tools hidden">
             <button id="btn-autoscroll" type="button" class="btn xs active-toggle" title="Toggle auto-scroll to newest log">Pin Top</button>
             <button id="btn-copy-logs" type="button" class="btn xs">Copy</button>
           </div>
         </div>
 
-        <div id="panel-logs" class="intel-body">
+        <div id="panel-earnings" class="intel-body scroll-pane">
+          <div id="earnings-box" class="intel-stack"></div>
+        </div>
+
+        <div id="panel-logs" class="intel-body hidden">
           <div class="log-filter-row">
             <button type="button" class="log-chip active" data-logfilter="all">All</button>
             <button type="button" class="log-chip" data-logfilter="warn">Warn/Err</button>
@@ -133,6 +169,20 @@
         </div>
 
         <div id="panel-models" class="intel-body hidden scroll-pane">
+          <div id="sources-health-box" class="intel-stack"></div>
+          <div class="section-divider">Custom RSS / Bounty Feeds</div>
+          <form id="feed-add-form" class="inline-form">
+            <input id="feed-name" type="text" class="search-input" placeholder="Feed name" required />
+            <input id="feed-url" type="url" class="search-input" placeholder="https://.../rss.xml" required />
+            <button type="submit" class="btn xs primary">Add Feed</button>
+          </form>
+          <div id="feeds-list-box" class="intel-stack"></div>
+          <div class="section-divider">AI Models &amp; Live Provider Health</div>
+          <div class="wallet-top">
+            <span id="best-model-sub" class="kpi-sub">Top Model: —</span>
+            <button id="btn-check-providers" type="button" class="btn xs primary">Check Providers</button>
+          </div>
+          <div id="providers-health-box" class="intel-stack"></div>
           <div id="leaderboard-box" class="intel-stack"></div>
           <div id="extra-nets-line" class="net-footer"></div>
         </div>
@@ -148,6 +198,79 @@
       </aside>
     </div>
   </main>
+
+  <div id="settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="settings-title">Autopilot &amp; Receive-Only Payout Settings</h2>
+        <button id="btn-close-settings" type="button" class="btn xs">Close</button>
+      </div>
+      <form id="settings-form" class="modal-body">
+        <div class="form-grid">
+          <label class="form-field">
+            <span>Daily Auto-PR Cap (0 = Unlimited)</span>
+            <input id="set-daily-cap" type="number" min="0" max="200" class="search-input" placeholder="0 = Unlimited" />
+          </label>
+          <label class="form-field">
+            <span>Min Critic Score for Auto-PR</span>
+            <input id="set-min-score" type="number" min="70" max="98" class="search-input" />
+          </label>
+          <label class="form-field">
+            <span>Auto-Scan Interval (sec)</span>
+            <input id="set-interval" type="number" min="30" max="3600" class="search-input" />
+          </label>
+          <label class="form-field">
+            <span>Receive-Only UPI ID (INR)</span>
+            <input id="set-upi" type="text" class="search-input" placeholder="name@bank" />
+          </label>
+          <label class="form-field">
+            <span>USD → INR Auto-Payout Rail</span>
+            <select id="set-usd-rail" class="source-select">
+              <option value="stripe_connect">Stripe Connect → Indian Bank INR (BountyHub/Algora)</option>
+              <option value="paypal_india">PayPal India → Auto-Transfer INR to Bank</option>
+              <option value="payoneer">Payoneer → Indian Bank INR</option>
+            </select>
+          </label>
+          <label class="form-field">
+            <span>Payee Display Name</span>
+            <input id="set-payee" type="text" class="search-input" placeholder="Your Name" />
+          </label>
+          <label class="form-field">
+            <span>Skills (comma-separated)</span>
+            <input id="set-skills" type="text" class="search-input" placeholder="python,typescript,solana,ai" />
+          </label>
+          <label class="form-field">
+            <span>CoinDCX EVM Address (ETH/USDC/USDT/BSC/POL)</span>
+            <input id="set-evm" type="text" class="search-input" placeholder="0x..." />
+          </label>
+          <label class="form-field">
+            <span>Base USDC Address (0x... CoinDCX or MetaMask/Rabby)</span>
+            <input id="set-base" type="text" class="search-input" placeholder="0x... (unlocks POIDH + Base L2 bounties)" />
+          </label>
+          <label class="form-field">
+            <span>Arbitrum USDC Address (0x... CoinDCX or MetaMask/Rabby)</span>
+            <input id="set-arb" type="text" class="search-input" placeholder="0x... (unlocks Arbitrum L2 bounties)" />
+          </label>
+          <label class="form-field">
+            <span>CoinDCX Solana Address (SOL / SPL USDC)</span>
+            <input id="set-sol" type="text" class="search-input" placeholder="Base58 Solana address" />
+          </label>
+          <label class="form-field">
+            <span>CoinDCX BTC Mainnet Address</span>
+            <input id="set-btc" type="text" class="search-input" placeholder="bc1q..." />
+          </label>
+          <label class="form-field">
+            <span>CoinDCX TRON TRC-20 Address</span>
+            <input id="set-trx" type="text" class="search-input" placeholder="T..." />
+          </label>
+        </div>
+        <div class="modal-note">Receive-only deposit addresses only — NEVER enter private keys, seed phrases, OTPs, or UPI PINs.</div>
+        <div class="modal-foot">
+          <button type="submit" class="btn emerald sm">Save Settings</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/static/app.js"></script>

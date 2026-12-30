@@ -10,3 +10,4 @@ agents/
 tools/
 .venv/
 venv/
+.pytest_cache/

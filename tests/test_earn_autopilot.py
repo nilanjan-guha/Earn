@@ -1,0 +1,669 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import agent, ai_router, db, prices, scanner
+
+
+def test_price_conversion_and_bounty_estimation():
+    sample_rates = {"BTC": 4800000.0, "ETH": 150000.0, "SOL": 6000.0, "USDC": 97.5, "USDT": 97.8, "INR": 1.0}
+    assert prices.convert_to_inr(10.0, "USDC", sample_rates) == 975.0
+    assert prices.convert_to_inr(0.25, "SOL", sample_rates) == 1500.0
+    assert prices.convert_to_inr(5000.0, "INR", sample_rates) == 5000.0
+    assert prices.convert_to_inr(0.0, "BTC", sample_rates) == 0.0
+
+    assert prices.estimate_bounty_inr("₹17,000 INR", "INR", sample_rates) == 17000.0
+    assert prices.estimate_bounty_inr("25 USDC", "USDC", sample_rates) == 2437.5
+    assert prices.estimate_bounty_inr("0.25 SOL", "SOL", sample_rates) == 1500.0
+    assert prices.estimate_bounty_inr("$100", "USDC", sample_rates) == 9750.0
+    assert prices.estimate_bounty_inr("Open Code Bounty", "USDC", sample_rates) == 0.0
+
+
+def test_scanner_trap_shield_and_currency_detection():
+    assert scanner.detect_trap_or_injection("inchang-ing/zcode-PR", "Fresh issue inbox", "") != ""
+    assert scanner.detect_trap_or_injection("WholeTroutMedia/quarantine", "Escrow test", "") != ""
+    assert scanner.detect_trap_or_injection("org/real-repo", "Fix parser bug", "Clean description") == ""
+
+    inr_pay = scanner.detect_currency_network_and_payout("₹15,000 INR", "Online Hackathon", "", "unstop_inr")
+    assert inr_pay["currency"] == "INR"
+    assert inr_pay["chain_match"] == "matched"
+
+    usdg_pay = scanner.detect_currency_network_and_payout("200 USDG", "Agentic Grant", "", "superteam_grant")
+    assert usdg_pay["currency"] == "USDG"
+    assert usdg_pay["network"] == "Solana"
+    assert usdg_pay["chain_match"] in {"matched", "check"}
+
+
+def test_ai_router_frontier_plans_and_cooldowns():
+    from app.config import get_runtime_config
+
+    cfg = get_runtime_config()
+    coding_plan = ai_router._build_route_plan("coding", "auto", "", cfg)
+    assert coding_plan[0] == ("gemini", "gemini-4-helium")
+    assert ("gemini", "gemini-3.1-flash-lite") in coding_plan
+    assert ("gemini", "gemini-3.5-flash-lite") in coding_plan
+    assert ("openrouter", "z-ai/glm-5.3:free") in coding_plan
+
+    writing_plan = ai_router._build_route_plan("writing", "auto", "", cfg)
+    assert writing_plan[0] == ("gemini", "gemini-3.5-flash")
+
+    ai_router._record_model_health("testprov", "testmod", False, "HTTP 402 insufficient_credits")
+    assert ai_router.is_model_in_cooldown("testprov", "testmod") is True
+    ai_router._record_model_health("testprov", "testmod", True)
+    assert ai_router.is_model_in_cooldown("testprov", "testmod") is False
+
+
+def test_agent_json_parser_and_safe_test_gates():
+    assert agent._parse_json_response('```json\n{"merge_readiness_score": 91, "verdict": "Clean"}\n```')["merge_readiness_score"] == 91
+    assert agent._parse_json_response("{'merge_readiness_score': 88, 'verdict': 'Good'}")["merge_readiness_score"] == 88
+
+    safe_py = "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(1+1, 2)\n"
+    unsafe_py = "import os\nos.system('whoami')\n"
+    assert agent._is_safe_stdlib_py_test(safe_py) is True
+    assert agent._is_safe_stdlib_py_test(unsafe_py) is False
+
+    safe_js = "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => assert.equal(1+1, 2));\n"
+    unsafe_js = "import test from 'node:test';\nimport { execSync } from 'node:child_process';\n"
+    assert agent._is_safe_stdlib_js_test(safe_js) is True
+    assert agent._is_safe_stdlib_js_test(unsafe_js) is False
+
+
+def test_db_persistence_and_verified_ledger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_earn.db")
+    db.init_db()
+
+    db.set_autopilot_setting("auto_submit_pr_enabled", "1")
+    db.set_autopilot_setting("daily_pr_cap", "7")
+    assert db.get_autopilot_setting("auto_submit_pr_enabled") == "1"
+    assert db.get_autopilot_setting("daily_pr_cap") == "7"
+
+    assert db.count_daily_actions("auto_pr_submit") == 0
+    assert db.has_recorded_action("auto_pr_submit", "bounty_1") is False
+    db.record_daily_action("auto_pr_submit", "bounty_1", "https://github.com/a/b/pull/1")
+    assert db.count_daily_actions("auto_pr_submit") == 1
+    assert db.has_recorded_action("auto_pr_submit", "bounty_1") is True
+
+    db.add_ledger_entry(
+        entry_type="client_earning",
+        amount_inr=2450.0,
+        note="VERIFIED ON-CHAIN: +25 USDC",
+        verification_source="onchain_verified",
+        currency="USDC",
+        crypto_amount=25.0,
+        network="solana",
+        inr_rate=98.0,
+    )
+    db.add_ledger_entry(
+        entry_type="client_earning",
+        amount_inr=5000.0,
+        note="UPI Confirmed: Unstop Winner",
+        verification_source="manual_upi_confirmed",
+        currency="INR",
+    )
+    summary = db.get_ledger_summary(1000.0)
+    assert summary["verified_onchain_earnings_inr"] == 2450.0
+    assert summary["verified_upi_earnings_inr"] == 5000.0
+    assert summary["total_earnings_inr"] == 7450.0
+
+
+def test_auto_submit_pr_10_gates_enforce_safety(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_gates.db")
+    db.init_db()
+    db.upsert_discovered_job(
+        {
+            "id": "gh_test_1",
+            "source": "github_bounty",
+            "title": "Fix bug (50 USDC)",
+            "company": "org/repo",
+            "url": "https://github.com/org/repo/issues/1",
+            "budget_text": "50 USDC",
+            "description": "Real bounty",
+            "currency": "USDC",
+            "network": "ERC-20",
+            "chain_match": "matched",
+            "agent_access": "AGENT_ALLOWED",
+        }
+    )
+    db.create_spawned_agent(
+        {
+            "id": "agent_test1",
+            "bounty_id": "gh_test_1",
+            "bounty_title": "Fix bug (50 USDC)",
+            "agent_name": "Test Agent",
+            "specialty": "coding",
+            "status": "completed",
+            "repo_cloned": True,
+            "syntax_ok": True,
+            "review_score": 72,
+            "files_created": ["solution.patch"],
+        }
+    )
+
+    # Gate 4: Score 72 < 85 MUST be held
+    res_low = asyncio.run(agent.auto_submit_pr_if_eligible("agent_test1", daily_cap=5, min_score=85))
+    assert res_low["submitted"] is False
+    assert "below auto-submit threshold" in res_low["reason"]
+
+    # Raise score to 92, but mark NO_AI_POLICY -> Gate 6 MUST block
+    db.update_spawned_agent("agent_test1", {"review_score": 92})
+    db.update_job("gh_test_1", {"agent_access": "NO_AI_POLICY"})
+    res_pol = asyncio.run(agent.auto_submit_pr_if_eligible("agent_test1", daily_cap=5, min_score=85))
+    assert res_pol["submitted"] is False
+    assert "Maintainer policy" in res_pol["reason"]
+
+    # Allow agent access, but live legit returns FAKE_OR_MIRROR -> Gate 7 MUST block
+    db.update_job("gh_test_1", {"agent_access": "AGENT_ALLOWED"})
+    with patch("app.legit_agent.verify_bounty_legitimacy", new=AsyncMock(return_value={"legit_status": "FAKE_OR_MIRROR", "legit_reason": "trap"})):
+        res_fake = asyncio.run(agent.auto_submit_pr_if_eligible("agent_test1", daily_cap=5, min_score=85))
+    assert res_fake["submitted"] is False
+    assert "FAKE_OR_MIRROR" in res_fake["reason"]
+
+
+def test_fastapi_routes_and_security_headers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_api.db")
+    db.init_db()
+    from app import main as app_main
+
+    client = TestClient(app_main.app, raise_server_exceptions=False)
+    r_health = client.get("/api/health")
+    assert r_health.status_code == 200
+    assert r_health.json()["ok"] is True
+    assert r_health.headers.get("x-frame-options") == "DENY"
+    assert "script-src 'self'" in (r_health.headers.get("content-security-policy") or "")
+
+    # Cross-origin CSRF protection
+    r_csrf = client.post("/api/autopilot/config", json={"daily_pr_cap": 4}, headers={"Origin": "https://evil.example"})
+    assert r_csrf.status_code == 403
+
+    # Valid local autopilot config update
+    r_cfg = client.post("/api/autopilot/config", json={"auto_submit_pr_enabled": True, "daily_pr_cap": 6, "min_auto_pr_score": 86})
+    assert r_cfg.status_code == 200
+    assert r_cfg.json()["daily_pr_cap"] == 6
+    assert r_cfg.json()["min_auto_pr_score"] == 86
+
+    # State payload includes verified earnings pipeline
+    r_state = client.get("/api/state")
+    assert r_state.status_code == 200
+    body = r_state.json()
+    assert "earnings_pipeline" in body
+    assert "submitted_prs" in body
+    assert "prices" in body
+    assert body["scanner"]["daily_pr_cap"] == 6
+
+
+def test_merged_pr_auto_claim_respects_no_public_wallet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_claim.db")
+    db.init_db()
+    db.upsert_discovered_job(
+        {
+            "id": "gh_priv_1",
+            "source": "github_bounty",
+            "title": "Fix issue (50 USDC)",
+            "company": "org/repo",
+            "url": "https://github.com/org/repo/issues/9",
+            "budget_text": "50 USDC",
+            "description": "No public wallet addresses — claim privately.",
+            "currency": "USDC",
+            "network": "ERC-20",
+            "chain_match": "matched",
+        }
+    )
+    res = asyncio.run(agent.auto_claim_merged_pr_payout("gh_priv_1", "https://github.com/org/repo/pull/10"))
+    assert res["claimed"] is False
+    assert "forbids public wallet" in res["reason"]
+
+
+def test_auto_maintain_open_pr_respects_policy_and_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_maint.db")
+    db.init_db()
+    db.upsert_discovered_job(
+        {
+            "id": "gh_m1",
+            "source": "github_bounty",
+            "title": "Fix bug",
+            "company": "org/repo",
+            "url": "https://github.com/org/repo/issues/2",
+            "budget_text": "20 USDC",
+            "description": "desc",
+            "currency": "USDC",
+            "network": "ERC-20",
+            "chain_match": "matched",
+            "agent_access": "NO_AI_POLICY",
+        }
+    )
+    db.create_spawned_agent(
+        {
+            "id": "agent_m1",
+            "bounty_id": "gh_m1",
+            "bounty_title": "Fix bug",
+            "agent_name": "Test",
+            "specialty": "coding",
+            "status": "completed",
+            "pr_compare_url": "https://github.com/org/repo/pull/5",
+        }
+    )
+    res_pol = asyncio.run(agent.auto_maintain_open_pr("agent_m1", "https://github.com/org/repo/pull/5"))
+    assert res_pol["fixed"] is False
+    assert "Maintainer policy" in res_pol["reason"]
+
+    db.update_job("gh_m1", {"agent_access": "AGENT_ALLOWED"})
+    db.record_daily_action("auto_pr_fix", "agent_m1:fix2", "done")
+    res_cap = asyncio.run(agent.auto_maintain_open_pr("agent_m1", "https://github.com/org/repo/pull/5"))
+    assert res_cap["fixed"] is False
+    assert "max 2" in res_cap["reason"]
+
+
+def test_local_import_verifier_and_conflict_marker_guard(tmp_path: Path):
+    repo_dir = tmp_path / "repo"
+    sol_dir = tmp_path / "sol"
+    (repo_dir / "src").mkdir(parents=True)
+    (sol_dir / "src").mkdir(parents=True)
+    (repo_dir / "src" / "helper.ts").write_text("export const ok = 1;\n", encoding="utf-8")
+    (repo_dir / "src" / "utils.py").write_text("def add(a, b): return a + b\n", encoding="utf-8")
+
+    # Good TS import (including .js -> .ts ESM mapping) passes; bad import fails
+    good_ts = "import { ok } from './helper.js';\nexport const x = ok;\n"
+    bad_ts = "import { nope } from './does_not_exist.js';\nexport const x = nope;\n"
+    assert agent._verify_js_ts_relative_imports(good_ts, "src/index.ts", sol_dir, repo_dir) == []
+    assert len(agent._verify_js_ts_relative_imports(bad_ts, "src/index.ts", sol_dir, repo_dir)) == 1
+
+    # Good Python relative import passes; bad fails
+    good_py = "from .utils import add\n"
+    bad_py = "from .ghost_module import x\n"
+    assert agent._verify_py_relative_imports(good_py, "src/main.py", sol_dir, repo_dir) == []
+    assert len(agent._verify_py_relative_imports(bad_py, "src/main.py", sol_dir, repo_dir)) == 1
+
+    # Conflict markers caught by verifier
+    bad_file = sol_dir / "src" / "broken.py"
+    bad_file.write_text("<<<<<<< HEAD\nx = 1\n=======\nx = 2\n>>>>>>> main\n", encoding="utf-8")
+    ok, _rep, errs = agent._verify_generated_files_sync(sol_dir, ["src/broken.py"], repo_dir)
+    assert ok is False
+    assert any("conflict markers" in e.lower() for e in errs)
+
+
+def test_human_action_dismiss_and_rebase_nudge_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_actions.db")
+    db.init_db()
+    from app import main as app_main
+
+    client = TestClient(app_main.app, raise_server_exceptions=False)
+    r = client.post("/api/actions/dismiss", json={"action_key": "cla:bounty_123"})
+    assert r.status_code == 200
+    assert "cla:bounty_123" in db.list_dismissed_actions()
+
+    # Rebase & nudge guards respect NO_AI_POLICY and once-per-PR cap
+    db.upsert_discovered_job(
+        {
+            "id": "gh_rb1",
+            "source": "github_bounty",
+            "title": "Fix bug",
+            "company": "org/repo",
+            "url": "https://github.com/org/repo/issues/7",
+            "budget_text": "30 USDC",
+            "description": "desc",
+            "currency": "USDC",
+            "network": "ERC-20",
+            "chain_match": "matched",
+            "agent_access": "NO_AI_POLICY",
+        }
+    )
+    db.create_spawned_agent(
+        {
+            "id": "agent_rb1",
+            "bounty_id": "gh_rb1",
+            "bounty_title": "Fix bug",
+            "agent_name": "Test",
+            "specialty": "coding",
+            "status": "completed",
+            "pr_compare_url": "https://github.com/org/repo/pull/8",
+        }
+    )
+    rb_res = asyncio.run(agent.auto_rebase_conflicting_pr("agent_rb1", "https://github.com/org/repo/pull/8"))
+    assert rb_res["rebased"] is False
+    assert "Maintainer policy" in rb_res["reason"]
+
+    nd_res = asyncio.run(agent.auto_nudge_stale_pr("gh_rb1", "https://github.com/org/repo/pull/8"))
+    assert nd_res["nudged"] is False
+    assert "Maintainer policy" in nd_res["reason"]
+
+
+def test_bountyhub_usd_inr_rail_and_nsfw_filtering():
+    bh_pay = scanner.detect_currency_network_and_payout(
+        "$100 USD", "Fix OAuth redirect", "Escrowed via BountyHub Stripe", "bountyhub_bounty"
+    )
+    assert bh_pay["currency"] == "USD"
+    assert bh_pay["chain_match"] == "usd_inr_rail"
+    assert "INR" in bh_pay["payout_instructions"]
+
+    gh_usd_pay = scanner.detect_currency_network_and_payout(
+        "$75", "Fix TypeScript parser", "Paid bounty via Stripe", "github_bounty"
+    )
+    assert gh_usd_pay["chain_match"] == "usd_inr_rail"
+
+    # Mock BountyHub API payload: 1 clean TS bounty + 1 NSFW bounty + 1 solved bounty
+    mock_payload = {
+        "hasNextPage": False,
+        "data": [
+            {
+                "id": "bh_clean_1",
+                "issueState": "open",
+                "solved": False,
+                "claimed": False,
+                "retracted": False,
+                "isFrozen": False,
+                "htmlURL": "https://github.com/acme/clean-ts/issues/12",
+                "title": "Fix JWT refresh race condition",
+                "repositoryFullName": "acme/clean-ts",
+                "totalAmount": 50,
+                "language": "TypeScript",
+                "body": "Detailed reproducible issue with clear expected behavior and unit test instructions.",
+                "createdAt": "2026-12-29T10:00:00Z",
+            },
+            {
+                "id": "bh_nsfw_2",
+                "issueState": "open",
+                "solved": False,
+                "claimed": False,
+                "htmlURL": "https://github.com/SPLURT-Station/SPLURT-Station-13/issues/99",
+                "title": "NSFW content",
+                "repositoryFullName": "SPLURT-Station/SPLURT-Station-13",
+                "totalAmount": 200,
+                "language": "DM",
+                "body": "Filtered NSFW repo",
+            },
+            {
+                "id": "bh_solved_3",
+                "issueState": "open",
+                "solved": True,
+                "claimed": True,
+                "htmlURL": "https://github.com/acme/done/issues/1",
+                "title": "Already solved",
+                "repositoryFullName": "acme/done",
+                "totalAmount": 100,
+                "language": "Python",
+                "body": "Done",
+            },
+        ],
+    }
+
+    with patch("app.scanner._get_json_etag", new=AsyncMock(return_value=(200, mock_payload, {}))):
+        results = asyncio.run(scanner._fetch_bountyhub_bounties(None, ["typescript", "python"]))  # type: ignore[arg-type]
+
+    assert len(results) == 1
+    item = results[0]
+    assert item["source"] == "bountyhub_bounty"
+    assert item["chain_match"] == "usd_inr_rail"
+    assert item["legit_status"] == "LEGIT_ESCROWED"
+    assert item["action_url"] == "https://www.bountyhub.dev/en/bounty/view?id=bh_clean_1"
+    assert item["win_score"] >= 70
+
+
+def test_bountyhub_gate5_and_claim_action_in_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_bh.db")
+    db.init_db()
+    from app import main as app_main
+
+    db.upsert_discovered_job(
+        {
+            "id": "ghbounty_bh_1",
+            "source": "bountyhub_bounty",
+            "title": "Fix TypeScript bug ($50 USD)",
+            "company": "acme/clean-ts",
+            "url": "https://github.com/acme/clean-ts/issues/12",
+            "budget_text": "$50 USD",
+            "description": "Stripe-escrowed BountyHub issue",
+            "currency": "USD",
+            "network": "USD -> INR (Stripe Connect)",
+            "chain_match": "usd_inr_rail",
+            "estimated_inr": 4800.0,
+            "agent_access": "AGENT_ALLOWED",
+            "legit_status": "LEGIT_ESCROWED",
+            "action_url": "https://www.bountyhub.dev/en/bounty/view?id=bh_clean_1",
+        }
+    )
+    # Verify purge_usd_only_bounties does NOT delete BountyHub bounties
+    assert db.purge_usd_only_bounties() == 0
+    assert db.get_job("ghbounty_bh_1") is not None
+
+    db.create_spawned_agent(
+        {
+            "id": "agent_bh_1",
+            "bounty_id": "ghbounty_bh_1",
+            "bounty_title": "Fix TypeScript bug ($50 USD)",
+            "agent_name": "BH Agent",
+            "specialty": "coding",
+            "status": "completed",
+            "repo_cloned": True,
+            "syntax_ok": True,
+            "review_score": 92,
+            "files_created": ["solution.patch", "src/fix.ts"],
+        }
+    )
+
+    # Gate 5 MUST allow usd_inr_rail (should reach Gate 7 legit check, not reject at Gate 5!)
+    with patch(
+        "app.legit_agent.verify_bounty_legitimacy",
+        new=AsyncMock(return_value={"legit_status": "CROWDED", "legit_reason": "test stop after gate 5"}),
+    ):
+        res_gate = asyncio.run(agent.auto_submit_pr_if_eligible("agent_bh_1", daily_cap=10, min_score=85))
+    assert "Payout chain" not in res_gate["reason"]
+    assert "CROWDED" in res_gate["reason"]
+
+    # Mark submitted with PR URL -> /api/state must surface blinking CLAIM BOUNTYHUB card with pr_url_copy & action_url
+    db.update_spawned_agent("agent_bh_1", {"pr_compare_url": "https://github.com/acme/clean-ts/pull/42"})
+    db.update_job("ghbounty_bh_1", {"status": "submitted"})
+    client = TestClient(app_main.app, raise_server_exceptions=False)
+    r = client.get("/api/state")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["counts"]["bountyhub_bounty"] == 1
+    assert body["counts"]["usd_inr_bounties"] == 1
+    bh_actions = [a for a in body["needs_your_click"] if a["kind"] == "CLAIM BOUNTYHUB"]
+    assert len(bh_actions) == 1
+    assert bh_actions[0]["pr_url_copy"] == "https://github.com/acme/clean-ts/pull/42"
+    assert bh_actions[0]["url"] == "https://www.bountyhub.dev/en/bounty/view?id=bh_clean_1"
+
+
+def test_algora_scanner_and_auto_claim_pr_body():
+    mock_gh = {
+        "items": [
+            {
+                "html_url": "https://github.com/acme/ai-sdk/issues/42",
+                "repository_url": "https://api.github.com/repos/acme/ai-sdk",
+                "number": 42,
+                "title": "Add streaming retry support",
+                "body": "Algora escrowed bounty — use /attempt #42 to start.",
+                "labels": [{"name": "💎 Bounty"}, {"name": "$150"}],
+                "assignees": [],
+                "comments": 1,
+                "created_at": "2026-12-29T12:00:00Z",
+            }
+        ]
+    }
+    with patch("app.scanner._get_json_etag", new=AsyncMock(return_value=(200, mock_gh, {}))):
+        items = asyncio.run(scanner._fetch_algora_bounties(None, ["typescript", "python"]))  # type: ignore[arg-type]
+    assert len(items) == 1
+    it = items[0]
+    assert it["source"] == "algora_bounty"
+    assert it["legit_status"] == "LEGIT_ESCROWED"
+    assert it["budget_text"] == "$150 USD"
+
+    _title, body = agent._build_natural_pr_body(
+        {"issue_number": "42", "bounty_title": it["title"], "plan_summary": "Added retry support."},
+        it,
+        {},
+        "M src/retry.ts",
+    )
+    assert "Closes #42" in body
+    assert "/claim #42" in body
+
+
+def test_unlimited_mode_stop_resume_and_post_click_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_resume_click.db")
+    db.init_db()
+    from app import main as app_main
+
+    # 1. Stop & Resume: working job interrupted by shutdown recovers with resume_priority=1
+    db.upsert_discovered_job(
+        {
+            "id": "gh_working_1",
+            "source": "bountyhub_bounty",
+            "title": "Interrupted TS fix ($40 USD)",
+            "company": "acme/repo",
+            "url": "https://github.com/acme/repo/issues/5",
+            "budget_text": "$40 USD",
+            "description": "Escrowed",
+            "currency": "USD",
+            "chain_match": "usd_inr_rail",
+            "estimated_inr": 3900.0,
+            "agent_access": "AGENT_ALLOWED",
+            "legit_status": "LEGIT_ESCROWED",
+            "action_url": "https://www.bountyhub.dev/en/bounty/view?id=bh_5",
+        }
+    )
+    db.update_job("gh_working_1", {"status": "working"})
+    rec_jobs, _rec_ag = db.recover_stale_jobs_and_agents()
+    assert rec_jobs == 1
+    recovered = db.get_job("gh_working_1")
+    assert recovered["status"] == "discovered"
+    assert int(recovered["resume_priority"]) == 1
+
+    # 2. Unlimited Mode (daily_pr_cap = 0): never hits Gate 1 even after 15 PRs today
+    for i in range(15):
+        db.record_daily_action("auto_pr_submit", f"other_{i}", f"https://github.com/a/b/pull/{i}")
+    db.create_spawned_agent(
+        {
+            "id": "agent_unlim",
+            "bounty_id": "gh_working_1",
+            "bounty_title": "Interrupted TS fix ($40 USD)",
+            "agent_name": "Agent",
+            "specialty": "coding",
+            "status": "completed",
+            "repo_cloned": True,
+            "syntax_ok": True,
+            "review_score": 93,
+            "files_created": ["solution.patch"],
+        }
+    )
+    with patch(
+        "app.legit_agent.verify_bounty_legitimacy",
+        new=AsyncMock(return_value={"legit_status": "CROWDED", "legit_reason": "stop after gate 1"}),
+    ):
+        res_u = asyncio.run(agent.auto_submit_pr_if_eligible("agent_unlim", daily_cap=0, min_score=85))
+    assert "cap reached" not in res_u["reason"].lower()
+    assert "CROWDED" in res_u["reason"]
+
+    # 3. Post-click tracking: clicking Done on CLAIM BOUNTYHUB stops blinking & enters tracked_progress!
+    db.update_spawned_agent("agent_unlim", {"pr_compare_url": "https://github.com/acme/repo/pull/99"})
+    db.update_job("gh_working_1", {"status": "submitted"})
+    client = TestClient(app_main.app, raise_server_exceptions=False)
+
+    r_cfg = client.post("/api/autopilot/config", json={"daily_pr_cap": 0})
+    assert r_cfg.status_code == 200
+    assert r_cfg.json()["daily_pr_cap"] == 0
+
+    r_click = client.post(
+        "/api/actions/dismiss",
+        json={"action_key": "bh_claim:gh_working_1", "bounty_id": "gh_working_1", "kind": "CLAIM BOUNTYHUB"},
+    )
+    assert r_click.status_code == 200
+    assert r_click.json()["tracked_stage"] == "bountyhub_claimed"
+
+    r_st = client.get("/api/state")
+    assert r_st.status_code == 200
+    st = r_st.json()
+    assert st["scanner"]["unlimited_mode"] is True
+    assert not [a for a in st["needs_your_click"] if a["action_key"] == "bh_claim:gh_working_1"]
+    prog = [p for p in st["tracked_progress"] if p["bounty_id"] == "gh_working_1"]
+    assert len(prog) == 1
+    assert prog[0]["step_index"] == 3
+    assert prog[0]["human_click_status"] == "bountyhub_claimed"
+    assert "BountyHub Claim Linked" in prog[0]["live_detail"]
+
+
+def test_code_only_sniper_purges_hackathons_and_blocks_monorepos(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_sniper.db")
+    db.init_db()
+
+    # Insert 1 manual hackathon, 1 non-coding blog/question, 1 real escrowed Opire code bounty
+    db.upsert_discovered_job(
+        {
+            "id": "unstop_hack_1",
+            "source": "unstop_inr",
+            "title": "Register for Online Hackathon",
+            "company": "Unstop",
+            "url": "https://unstop.com/hackathons/1",
+            "budget_text": "₹50,000 INR",
+            "currency": "INR",
+            "chain_match": "matched",
+            "estimated_inr": 50000.0,
+        }
+    )
+    db.upsert_discovered_job(
+        {
+            "id": "gh_blog_1",
+            "source": "github_bounty",
+            "title": "Bounty scope + safe-harbor clarification before testing",
+            "company": "fwmu/rat-sdk",
+            "url": "https://github.com/fwmu/rat-sdk/issues/1",
+            "budget_text": "$500",
+            "currency": "USD",
+            "chain_match": "usd_inr_rail",
+            "estimated_inr": 48000.0,
+        }
+    )
+    db.upsert_discovered_job(
+        {
+            "id": "opire_real_1",
+            "source": "opire_bounty",
+            "title": "Implement pre-pay check for x402 endpoint",
+            "company": "agent402-dev/agent402-toolkit",
+            "url": "https://github.com/agent402-dev/agent402-toolkit/issues/9",
+            "budget_text": "100 USDC",
+            "currency": "USDC",
+            "chain_match": "matched",
+            "estimated_inr": 9800.0,
+            "legit_status": "LEGIT_ESCROWED",
+        }
+    )
+
+    removed = db.purge_manual_portal_and_hackathon_jobs()
+    assert removed == 2
+    assert db.get_job("unstop_hack_1") is None
+    assert db.get_job("gh_blog_1") is None
+    assert db.get_job("opire_real_1") is not None
+
+    assert scanner.is_giant_monorepo("microg/GmsCore") is True
+    assert scanner.is_giant_monorepo("react/react") is True
+    assert scanner.is_giant_monorepo("agent402-dev/agent402-toolkit") is False
+    assert scanner.requires_manual_registration("Apply", "Please fill out this form at docs.google.com/forms/123") is True
+    assert scanner.requires_manual_registration("Fix parser bug", "Open a PR fixing parse_url()") is False
+
+
+def test_ruff_fatal_verifier_and_fuzzy_indentation_replace(tmp_path: Path):
+    sol_dir = tmp_path / "sol"
+    sol_dir.mkdir(parents=True)
+    # Undefined variable must be caught by `python -m ruff check --select E9,F63,F7,F82`
+    bad_py = sol_dir / "broken_ref.py"
+    bad_py.write_text("def compute(x):\n    return x + undefined_magic_var\n", encoding="utf-8")
+    ok, _rep, errs = agent._verify_generated_files_sync(sol_dir, ["broken_ref.py"], None)
+    assert ok is False
+    assert any("ruff" in e.lower() or "undefined_magic_var" in e for e in errs)
+
+    # Indentation-tolerant unique fuzzy replace must apply cleanly
+    src = "def greet():\n    x = 1\n    return x + 1\n"
+    out = agent._replace_unique_fuzzy(src, "  x = 1\n  return x + 1", "    x = 2\n    return x + 10")
+    assert out is not None
+    assert "return x + 10" in out
+
+
+
+
+
+
+

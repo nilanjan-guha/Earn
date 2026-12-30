@@ -15,8 +15,10 @@ def utc_now() -> str:
 
 
 def get_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=15.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=15000;")
     return conn
 
 
@@ -174,6 +176,26 @@ def init_db() -> None:
                 report_count INTEGER DEFAULT 0,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS autopilot_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS daily_actions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                action_type TEXT NOT NULL,
+                target_key TEXT NOT NULL,
+                day_utc TEXT NOT NULL,
+                note TEXT DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS dismissed_actions (
+                action_key TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL
+            );
             """
         )
 
@@ -192,9 +214,29 @@ def init_db() -> None:
             ("legit_status", "TEXT DEFAULT 'UNCHECKED'"),
             ("legit_reason", "TEXT DEFAULT ''"),
             ("manual_steps", "TEXT DEFAULT '[]'"),
+            ("pr_ci_status", "TEXT DEFAULT ''"),
+            ("pr_review_status", "TEXT DEFAULT ''"),
+            ("claim_commented", "INTEGER DEFAULT 0"),
+            ("action_url", "TEXT DEFAULT ''"),
+            ("resume_priority", "INTEGER DEFAULT 0"),
+            ("human_click_status", "TEXT DEFAULT ''"),
+            ("human_clicked_at", "TEXT DEFAULT ''"),
+            ("human_progress_note", "TEXT DEFAULT ''"),
         ]:
             if col not in job_cols:
                 conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
+
+        ledger_cols = {r["name"] for r in conn.execute("PRAGMA table_info(ledger_entries)").fetchall()}
+        for col, ddl in [
+            ("verification_source", "TEXT DEFAULT 'manual_upi_confirmed'"),
+            ("currency", "TEXT DEFAULT 'INR'"),
+            ("crypto_amount", "REAL DEFAULT 0"),
+            ("network", "TEXT DEFAULT ''"),
+            ("inr_rate", "REAL DEFAULT 1.0"),
+            ("tx_ref", "TEXT DEFAULT ''"),
+        ]:
+            if col not in ledger_cols:
+                conn.execute(f"ALTER TABLE ledger_entries ADD COLUMN {col} {ddl}")
 
         ag_cols = {r["name"] for r in conn.execute("PRAGMA table_info(spawned_agents)").fetchall()}
         for col, ddl in [
@@ -217,7 +259,12 @@ def purge_non_bounty_jobs() -> int:
         cur = conn.execute(
             """
             DELETE FROM jobs
-            WHERE source NOT IN ('github_bounty', 'superteam_bounty', 'bug_bounty', 'devpost_challenge', 'custom')
+            WHERE source NOT IN (
+                'github_bounty', 'bountyhub_bounty', 'algora_bounty', 'opire_bounty', 'poidh_bounty',
+                'superteam_bounty', 'superteam_grant', 'unstop_inr', 'devfolio_online',
+                'immunefi_bounty', 'cantina_bounty', 'sherlock_contest',
+                'bug_bounty', 'devpost_challenge', 'custom'
+            )
               AND source NOT LIKE 'rss:%'
             """
         )
@@ -273,6 +320,12 @@ def purge_trap_and_honeypot_bounties() -> int:
                       OR LOWER(company) LIKE '%bountyscout%'
                       OR LOWER(company) LIKE '%bounty-bot%'
                       OR LOWER(company) LIKE '%alfrexo95%'
+                      OR LOWER(company) LIKE '%zcode-pr%'
+                      OR LOWER(company) LIKE '%payout-skip-index%'
+                      OR LOWER(company) LIKE '%agenticgigs%'
+                      OR LOWER(company) LIKE '%chatmcp/mcpso%'
+                      OR LOWER(company) LIKE '%cmd_and_ctrl%'
+                      OR LOWER(company) LIKE '%flop-evidence-scout%'
                       OR LOWER(description) LIKE '%bounty encontrado%'
                       OR LOWER(company) LIKE '%bot-trap%'
                       OR LOWER(company) LIKE '%agent-trap%'
@@ -294,7 +347,7 @@ def purge_trap_and_honeypot_bounties() -> int:
 
 
 def purge_usd_only_bounties() -> int:
-    """Remove USD-only bounties (no USD payout rail configured) so the app focuses strictly on Crypto & INR."""
+    """Remove only non-escrowed unpriced USD spam; preserve escrowed USD->INR bounties (BountyHub, Opire, GitHub concrete $ bounties)."""
     with get_conn() as conn:
         ids = [
             r["id"]
@@ -302,7 +355,84 @@ def purge_usd_only_bounties() -> int:
                 """
                 SELECT id FROM jobs
                 WHERE status NOT IN ('submitted', 'paid')
-                  AND (chain_match = 'usd_only' OR (UPPER(COALESCE(currency, '')) = 'USD' AND chain_match NOT IN ('matched', 'check')))
+                  AND source NOT IN ('bountyhub_bounty', 'algora_bounty', 'opire_bounty', 'github_bounty', 'bug_bounty')
+                  AND chain_match = 'usd_only'
+                """
+            ).fetchall()
+        ]
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        conn.execute(f"DELETE FROM spawned_agents WHERE bounty_id IN ({placeholders})", ids)
+        cur = conn.execute(f"DELETE FROM jobs WHERE id IN ({placeholders})", ids)
+        return cur.rowcount or 0
+
+
+def purge_non_eligible_grants_and_quizzes() -> int:
+    """Purge non-India regional grants (Touching Grass, Singapore/USA/Thailand/etc.), non-tech Unstop quizzes, and payout-support complaints."""
+    with get_conn() as conn:
+        ids = [
+            r["id"]
+            for r in conn.execute(
+                """
+                SELECT id FROM jobs
+                WHERE status NOT IN ('submitted', 'paid')
+                  AND (
+                      LOWER(title) LIKE '%touching grass%'
+                      OR LOWER(title) LIKE '%correction request:%'
+                      OR LOWER(title) LIKE '%payout record%'
+                      OR LOWER(title) LIKE '%bhagavad gita%'
+                      OR LOWER(title) LIKE '%mela quiz%'
+                      OR LOWER(title) LIKE '%pawstar%'
+                      OR LOWER(title) LIKE '%lens of change%'
+                      OR (
+                          source = 'superteam_grant'
+                          AND LOWER(title || ' ' || company) NOT LIKE '%india%'
+                          AND (
+                              LOWER(company) LIKE 'superteam %'
+                              AND LOWER(company) NOT IN ('superteam', 'superteam global', 'superteam earn', 'superteam foundation')
+                          )
+                      )
+                  )
+                """
+            ).fetchall()
+        ]
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        conn.execute(f"DELETE FROM spawned_agents WHERE bounty_id IN ({placeholders})", ids)
+        cur = conn.execute(f"DELETE FROM jobs WHERE id IN ({placeholders})", ids)
+        return cur.rowcount or 0
+
+
+def purge_manual_portal_and_hackathon_jobs() -> int:
+    """
+    Autonomous Code-Only Sniper Cleanup:
+    Removes manual-registration hackathons, grants, web-portal contests, and non-coding blog/question issues
+    from the active queue (NEVER deletes anything already submitted or paid!).
+    """
+    with get_conn() as conn:
+        ids = [
+            r["id"]
+            for r in conn.execute(
+                """
+                SELECT id FROM jobs
+                WHERE status NOT IN ('submitted', 'paid')
+                  AND (
+                      source IN (
+                          'unstop_inr', 'devfolio_online', 'devpost_challenge',
+                          'superteam_bounty', 'superteam_grant', 'poidh_bounty',
+                          'immunefi_bounty', 'cantina_bounty', 'sherlock_contest', 'bug_bounty'
+                      )
+                      OR LOWER(title) LIKE '%what''s the status%'
+                      OR LOWER(title) LIKE '%safe-harbor clarification%'
+                      OR LOWER(title) LIKE '%bounty scope%'
+                      OR LOWER(title) LIKE '%bounty program is%'
+                      OR title LIKE '%实战%'
+                      OR title LIKE '%教程%'
+                      OR title LIKE '%扫荡%'
+                      OR LOWER(company) LIKE '%ai-for-money%'
+                  )
                 """
             ).fetchall()
         ]
@@ -315,13 +445,13 @@ def purge_usd_only_bounties() -> int:
 
 
 def recover_stale_jobs_and_agents() -> tuple[int, int]:
-    """Recover jobs/agents left stuck in working/coding after a crash or server restart."""
+    """Recover jobs/agents left stuck in working/coding after a stop or restart — tagging interrupted jobs for immediate resume!"""
     now = utc_now()
     with get_conn() as conn:
         j_cur = conn.execute(
             """
             UPDATE jobs
-            SET status = 'discovered', updated_at = ?
+            SET status = 'discovered', resume_priority = 1, updated_at = ?
             WHERE status = 'working'
             """,
             (now,),
@@ -330,7 +460,7 @@ def recover_stale_jobs_and_agents() -> tuple[int, int]:
             """
             UPDATE spawned_agents
             SET status = 'failed',
-                error_text = COALESCE(NULLIF(error_text, ''), 'Interrupted by previous restart or Windows UTF-8 decode crash — click Retry.'),
+                error_text = COALESCE(NULLIF(error_text, ''), 'Interrupted by stop/restart — queued for automatic resume.'),
                 updated_at = ?
             WHERE status IN ('spawning', 'analyzing', 'coding')
             """,
@@ -385,18 +515,37 @@ def upsert_discovered_job(job: dict[str, Any]) -> bool:
             conn.execute(
                 """
                 UPDATE jobs
-                SET win_score = ?, competition_note = ?, currency = ?, network = ?,
-                    chain_match = ?, payout_instructions = ?, agent_access = COALESCE(NULLIF(?, ''), agent_access), updated_at = ?
+                SET source = CASE WHEN ? IN ('bountyhub_bounty', 'algora_bounty') THEN ? ELSE source END,
+                    budget_text = CASE WHEN ? IN ('bountyhub_bounty', 'algora_bounty') AND NULLIF(?, '') IS NOT NULL THEN ? ELSE budget_text END,
+                    win_score = ?, competition_note = ?, currency = ?, network = ?,
+                    chain_match = ?, payout_instructions = ?, estimated_inr = CASE WHEN ? > 0 THEN ? ELSE estimated_inr END,
+                    agent_access = COALESCE(NULLIF(?, ''), agent_access),
+                    legit_status = CASE WHEN ? = 'LEGIT_ESCROWED' THEN 'LEGIT_ESCROWED' ELSE legit_status END,
+                    legit_reason = CASE WHEN ? = 'LEGIT_ESCROWED' AND NULLIF(?, '') IS NOT NULL THEN ? ELSE legit_reason END,
+                    action_url = COALESCE(NULLIF(?, ''), action_url),
+                    updated_at = ?
                 WHERE id = ? AND status = 'discovered'
                 """,
                 (
+                    job.get("source", ""),
+                    job.get("source", ""),
+                    job.get("source", ""),
+                    job.get("budget_text", ""),
+                    job.get("budget_text", ""),
                     int(job.get("win_score", 50)),
                     job.get("competition_note", ""),
                     job.get("currency", "USD"),
                     job.get("network", ""),
                     job.get("chain_match", "check"),
                     job.get("payout_instructions", ""),
+                    float(job.get("estimated_inr") or 0),
+                    float(job.get("estimated_inr") or 0),
                     job.get("agent_access", "CHECK_RULES"),
+                    job.get("legit_status", ""),
+                    job.get("legit_status", ""),
+                    job.get("legit_reason", ""),
+                    job.get("legit_reason", ""),
+                    job.get("action_url", ""),
                     now,
                     job["id"],
                 ),
@@ -407,9 +556,10 @@ def upsert_discovered_job(job: dict[str, Any]) -> bool:
             INSERT INTO jobs (
                 id, source, title, company, url, category, tags, budget_text,
                 description, published_at, discovered_at, status, fit_score,
-                win_score, competition_note, scam_risk, scam_notes,
-                currency, network, chain_match, payout_instructions, agent_access, pr_checklist, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                win_score, competition_note, scam_risk, scam_notes, estimated_inr,
+                currency, network, chain_match, payout_instructions, agent_access, pr_checklist,
+                legit_status, legit_reason, action_url, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 job["id"],
@@ -429,12 +579,16 @@ def upsert_discovered_job(job: dict[str, Any]) -> bool:
                 job.get("competition_note", ""),
                 job.get("scam_risk", "low"),
                 job.get("scam_notes", ""),
+                float(job.get("estimated_inr") or 0),
                 job.get("currency", "USD"),
                 job.get("network", ""),
                 job.get("chain_match", "check"),
                 job.get("payout_instructions", ""),
                 job.get("agent_access", "CHECK_RULES"),
                 job.get("pr_checklist", ""),
+                job.get("legit_status", "UNCHECKED"),
+                job.get("legit_reason", ""),
+                job.get("action_url", ""),
                 now,
             ),
         )
@@ -521,6 +675,14 @@ def update_job(job_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
         "legit_status",
         "legit_reason",
         "manual_steps",
+        "pr_ci_status",
+        "pr_review_status",
+        "claim_commented",
+        "action_url",
+        "resume_priority",
+        "human_click_status",
+        "human_clicked_at",
+        "human_progress_note",
     }
     clean: dict[str, Any] = {}
     for k, v in fields.items():
@@ -644,12 +806,26 @@ def delete_spawned_agent_row(agent_id: str) -> int:
 
 
 def reset_stale_telemetry() -> int:
-    """Clear pre-fix telemetry rows polluted by the old Critic 0->75 fallback bug."""
+    """Clear pre-V5 poisoned telemetry rows (flash-lite coding loops & old Critic 0 fallback) once."""
     with get_conn() as conn:
+        done = conn.execute(
+            "SELECT value FROM autopilot_settings WHERE key = 'v5_telemetry_cleaned'"
+        ).fetchone()
+        removed = 0
         cur = conn.execute(
             "DELETE FROM model_telemetry WHERE provider = 'cloudflare' AND model = '@cf/meta/llama-3.1-8b-instruct'"
         )
-        return cur.rowcount or 0
+        removed += cur.rowcount or 0
+        if not done:
+            cur2 = conn.execute(
+                "DELETE FROM model_telemetry WHERE model IN ('gemini-3.5-flash-lite', '@cf/qwen/qwen2.5-coder-32b-instruct')"
+            )
+            removed += cur2.rowcount or 0
+            conn.execute(
+                "INSERT OR REPLACE INTO autopilot_settings (key, value, updated_at) VALUES ('v5_telemetry_cleaned', '1', ?)",
+                (utc_now(),),
+            )
+        return removed
 
 
 def list_spawned_agents(limit: int = 80) -> list[dict[str, Any]]:
@@ -672,13 +848,39 @@ def get_agents_for_bounty(bounty_id: str) -> list[dict[str, Any]]:
 # ---------- Ledger & Feeds ----------
 
 def add_ledger_entry(
-    entry_type: str, amount_inr: float, note: str = "", job_id: str = ""
+    entry_type: str,
+    amount_inr: float,
+    note: str = "",
+    job_id: str = "",
+    verification_source: str = "manual_upi_confirmed",
+    currency: str = "INR",
+    crypto_amount: float = 0.0,
+    network: str = "",
+    inr_rate: float = 1.0,
+    tx_ref: str = "",
 ) -> dict[str, Any]:
     now = utc_now()
     with get_conn() as conn:
         cur = conn.execute(
-            "INSERT INTO ledger_entries (entry_type, amount_inr, job_id, note, created_at) VALUES (?, ?, ?, ?, ?)",
-            (entry_type, float(amount_inr), job_id, note, now),
+            """
+            INSERT INTO ledger_entries (
+                entry_type, amount_inr, job_id, note,
+                verification_source, currency, crypto_amount, network, inr_rate, tx_ref, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                entry_type,
+                float(amount_inr),
+                job_id,
+                note,
+                verification_source,
+                (currency or "INR").upper(),
+                float(crypto_amount or 0.0),
+                network,
+                float(inr_rate or 1.0),
+                tx_ref,
+                now,
+            ),
         )
         row = conn.execute("SELECT * FROM ledger_entries WHERE id = ?", (cur.lastrowid,)).fetchone()
     return dict(row)
@@ -691,16 +893,22 @@ def get_ledger_summary(budget_cap_inr: float) -> dict[str, Any]:
             """
             SELECT
                 COALESCE(SUM(CASE WHEN entry_type = 'manual_expense' THEN amount_inr ELSE 0 END), 0) AS expenses,
-                COALESCE(SUM(CASE WHEN entry_type = 'client_earning' THEN amount_inr ELSE 0 END), 0) AS earnings
+                COALESCE(SUM(CASE WHEN entry_type = 'client_earning' THEN amount_inr ELSE 0 END), 0) AS earnings,
+                COALESCE(SUM(CASE WHEN entry_type = 'client_earning' AND verification_source = 'onchain_verified' THEN amount_inr ELSE 0 END), 0) AS onchain_earnings,
+                COALESCE(SUM(CASE WHEN entry_type = 'client_earning' AND COALESCE(verification_source, '') != 'onchain_verified' THEN amount_inr ELSE 0 END), 0) AS upi_earnings
             FROM ledger_entries
             """
         ).fetchone()
     expenses = float(totals["expenses"] or 0.0)
     earnings = float(totals["earnings"] or 0.0)
+    onchain_earnings = float(totals["onchain_earnings"] or 0.0)
+    upi_earnings = float(totals["upi_earnings"] or 0.0)
     return {
         "budget_cap_inr": float(budget_cap_inr),
         "total_manual_expenses_inr": round(expenses, 2),
         "total_earnings_inr": round(earnings, 2),
+        "verified_onchain_earnings_inr": round(onchain_earnings, 2),
+        "verified_upi_earnings_inr": round(upi_earnings, 2),
         "net_profit_inr": round(earnings - expenses, 2),
         "remaining_budget_inr": round(max(0.0, float(budget_cap_inr) - expenses), 2),
         "entries": [dict(r) for r in rows],
@@ -930,3 +1138,78 @@ def get_knowledge_for_topic(topic: str) -> dict[str, Any] | None:
             (f"%{t}%",),
         ).fetchone()
     return dict(row) if row else None
+
+
+# ---------- Persistent Autopilot Settings & Daily Rate-Limit Guard ----------
+
+def get_autopilot_setting(key: str, default: str = "") -> str:
+    with get_conn() as conn:
+        row = conn.execute("SELECT value FROM autopilot_settings WHERE key = ?", (key,)).fetchone()
+    return str(row["value"]) if row else default
+
+
+def set_autopilot_setting(key: str, value: Any) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO autopilot_settings (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (str(key)[:64], str(value)[:256], utc_now()),
+        )
+
+
+def get_all_autopilot_settings() -> dict[str, str]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT key, value FROM autopilot_settings").fetchall()
+    return {str(r["key"]): str(r["value"]) for r in rows}
+
+
+def count_daily_actions(action_type: str, day_utc: str | None = None) -> int:
+    day = day_utc or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS c FROM daily_actions WHERE action_type = ? AND day_utc = ?",
+            (action_type, day),
+        ).fetchone()
+    return int(row["c"] or 0) if row else 0
+
+
+def has_recorded_action(action_type: str, target_key: str) -> bool:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM daily_actions WHERE action_type = ? AND target_key = ? LIMIT 1",
+            (action_type, target_key),
+        ).fetchone()
+    return row is not None
+
+
+def record_daily_action(action_type: str, target_key: str, note: str = "") -> None:
+    now = utc_now()
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO daily_actions (action_type, target_key, day_utc, note, created_at) VALUES (?, ?, ?, ?, ?)",
+            (action_type[:40], target_key[:200], day, note[:300], now),
+        )
+
+
+def list_wallet_snapshots() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM wallet_snapshots ORDER BY asset_key ASC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def dismiss_human_action(action_key: str) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO dismissed_actions (action_key, created_at) VALUES (?, ?)",
+            (str(action_key)[:200], utc_now()),
+        )
+
+
+def list_dismissed_actions() -> set[str]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT action_key FROM dismissed_actions").fetchall()
+    return {str(r["action_key"]) for r in rows}

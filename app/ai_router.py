@@ -55,70 +55,91 @@ DEFAULT_ABLITERATION_MODELS: list[dict[str, Any]] = [
 
 GEMINI_MODELS: list[dict[str, Any]] = [
     {
+        "id": "gemini-4-helium",
+        "name": "Gemini 4 Helium (Live Frontier Coder)",
+        "provider": "gemini",
+        "context_length": 1048576,
+        "features": ["generate_content", "coding", "reasoning"],
+    },
+    {
+        "id": "gemini-3-flash-preview",
+        "name": "Gemini 3 Flash Preview (Fast Frontier Coder)",
+        "provider": "gemini",
+        "context_length": 1048576,
+        "features": ["generate_content", "coding", "reasoning"],
+    },
+    {
+        "id": "gemini-3.5-flash",
+        "name": "Gemini 3.5 Flash (Deep Coding & Writing)",
+        "provider": "gemini",
+        "context_length": 1048576,
+        "features": ["generate_content", "coding", "writing", "reasoning"],
+    },
+    {
+        "id": "gemini-3.1-flash-lite",
+        "name": "Gemini 3.1 Flash-Lite (High-Quota Fast Coder)",
+        "provider": "gemini",
+        "context_length": 1048576,
+        "features": ["generate_content", "coding", "high_throughput"],
+    },
+    {
+        "id": "gemini-3.5-flash-lite",
+        "name": "Gemini 3.5 Flash-Lite (High-Quota PR Winner)",
+        "provider": "gemini",
+        "context_length": 1048576,
+        "features": ["generate_content", "coding", "high_throughput"],
+    },
+    {
+        "id": "gemini-3.8-flash",
+        "name": "Gemini 3.8 Flash (Deep Reasoning Coder)",
+        "provider": "gemini",
+        "context_length": 1048576,
+        "features": ["generate_content", "coding", "reasoning"],
+    },
+    {
+        "id": "gemini-4-hydrogen",
+        "name": "Gemini 4 Hydrogen (Deep Reasoning)",
+        "provider": "gemini",
+        "context_length": 1048576,
+        "features": ["generate_content", "coding", "reasoning"],
+    },
+    {
         "id": "gemini-helium",
-        "name": "Gemini Helium (Fast Default)",
+        "name": "Gemini Helium (Interactions Reasoning)",
         "provider": "gemini",
         "context_length": 1048576,
         "features": ["interactions", "general", "coding"],
     },
-    {
-        "id": "gemini-4-neon",
-        "name": "Gemini 4 Neon (Frontier Fast)",
-        "provider": "gemini",
-        "context_length": 1048576,
-        "features": ["interactions", "reasoning", "coding"],
-    },
-    {
-        "id": "gemini-4-carbon",
-        "name": "Gemini 4 Carbon (Deepest Reasoning)",
-        "provider": "gemini",
-        "context_length": 1048576,
-        "features": ["interactions", "deep_reasoning", "coding"],
-    },
-    {
-        "id": "gemini-3.5-flash-lite",
-        "name": "Gemini 3.5 Flash-Lite (Ultra-Fast)",
-        "provider": "gemini",
-        "context_length": 1048576,
-        "features": ["interactions", "high_throughput"],
-    },
 ]
 
 OPENROUTER_MODELS: list[dict[str, Any]] = [
+    {
+        "id": "z-ai/glm-5.3:free",
+        "name": "GLM 5.3 (Free Frontier Coder)",
+        "provider": "openrouter",
+        "context_length": 131072,
+        "features": ["free", "coding", "reasoning"],
+    },
+    {
+        "id": "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "name": "Nemotron 3 Ultra 550B (Free Frontier Coder)",
+        "provider": "openrouter",
+        "context_length": 131072,
+        "features": ["free", "coding", "reasoning"],
+    },
+    {
+        "id": "nvidia/nemotron-3.5-lightning:free",
+        "name": "Nemotron 3.5 Lightning (Fast Free Coder)",
+        "provider": "openrouter",
+        "context_length": 131072,
+        "features": ["free", "coding"],
+    },
     {
         "id": "openrouter/free",
         "name": "OpenRouter Auto Free Router",
         "provider": "openrouter",
         "context_length": 128000,
         "features": ["free", "auto"],
-    },
-    {
-        "id": "openai/gpt-4o-mini",
-        "name": "GPT-4o Mini (via OpenRouter)",
-        "provider": "openrouter",
-        "context_length": 128000,
-        "features": ["fast", "json_mode"],
-    },
-    {
-        "id": "qwen/qwen-2.5-coder-32b-instruct",
-        "name": "Qwen 2.5 Coder 32B (Coding)",
-        "provider": "openrouter",
-        "context_length": 32768,
-        "features": ["coding"],
-    },
-    {
-        "id": "deepseek/deepseek-chat-v3-0324",
-        "name": "DeepSeek Chat v3 (via OpenRouter)",
-        "provider": "openrouter",
-        "context_length": 128000,
-        "features": ["coding", "reasoning"],
-    },
-    {
-        "id": "anthropic/claude-sonnet-4",
-        "name": "Claude Sonnet 4 (via OpenRouter)",
-        "provider": "openrouter",
-        "context_length": 200000,
-        "features": ["coding", "writing"],
     },
 ]
 
@@ -319,31 +340,81 @@ def _extract_gemini_json_text(data: dict[str, Any]) -> str:
     return "\n".join(parts).strip()
 
 
-async def _call_gemini_with_backup(prompt: str, system_instruction: str, model: str) -> str:
-    """Pure non-blocking async REST call to Gemini Interactions API (prevents hung sync threads)."""
+INTERACTIONS_ONLY_GEMINI_MODELS = {"gemini-helium", "gemini-4-neon", "gemini-4-carbon"}
+_gemini_key_rr: int = 0
+
+
+def _extract_generate_content_text(data: dict[str, Any]) -> str:
+    cands = data.get("candidates") or []
+    parts_out: list[str] = []
+    for cand in cands[:1]:
+        content = cand.get("content") or {}
+        for part in content.get("parts") or []:
+            if isinstance(part, dict) and part.get("text") and not part.get("thought"):
+                parts_out.append(str(part["text"]))
+    return "".join(parts_out).strip()
+
+
+async def _call_gemini_with_backup(
+    prompt: str, system_instruction: str, model: str, temperature: float = 0.35
+) -> str:
+    """
+    Pure non-blocking async REST call supporting BOTH standard Gemini generateContent
+    (gemini-4-helium, gemini-3-flash-preview, gemini-3.1-flash-lite, gemini-3.5-flash-lite, etc.)
+    AND Interactions API (gemini-helium), with round-robin 2-key load balancing + failover and 16K output tokens!
+    """
+    global _gemini_key_rr
     cfg = get_runtime_config()
-    keys = [k for k in [cfg["gemini_api_key"], cfg["gemini_api_key_backup"]] if k]
-    if not keys:
+    raw_keys = [k for k in [cfg["gemini_api_key"], cfg["gemini_api_key_backup"]] if k]
+    if not raw_keys:
         raise RuntimeError("No GEMINI_API_KEY configured in .env")
-    payload: dict[str, Any] = {"model": model, "input": prompt}
-    if system_instruction:
-        payload["system_instruction"] = system_instruction
+    # Round-robin across BOTH Gemini API keys to 2x free RPM & RPD capacity!
+    if len(raw_keys) > 1:
+        start = _gemini_key_rr % len(raw_keys)
+        _gemini_key_rr += 1
+        keys = raw_keys[start:] + raw_keys[:start]
+    else:
+        keys = raw_keys
+
+    use_interactions = model in INTERACTIONS_ONLY_GEMINI_MODELS
     last_err = ""
-    timeout = httpx.Timeout(connect=6.0, read=50.0, write=10.0, pool=6.0)
+    timeout = httpx.Timeout(connect=8.0, read=90.0, write=12.0, pool=8.0)
+
     async with httpx.AsyncClient(timeout=timeout) as client:
         for key in keys:
             try:
-                resp = await client.post(
-                    "https://generativelanguage.googleapis.com/v1beta/interactions",
-                    headers={"x-goog-api-key": key, "Content-Type": "application/json"},
-                    json=payload,
-                )
+                if use_interactions:
+                    payload: dict[str, Any] = {"model": model, "input": prompt}
+                    if system_instruction:
+                        payload["system_instruction"] = system_instruction
+                    resp = await client.post(
+                        "https://generativelanguage.googleapis.com/v1beta/interactions",
+                        headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                        json=payload,
+                    )
+                else:
+                    gc_payload: dict[str, Any] = {
+                        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                        "generationConfig": {
+                            "temperature": float(temperature),
+                            "maxOutputTokens": 16384,
+                        },
+                    }
+                    if system_instruction:
+                        gc_payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+                    resp = await client.post(
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                        headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                        json=gc_payload,
+                    )
+
                 if resp.status_code >= 400:
                     last_err = f"Gemini HTTP {resp.status_code}: {resp.text[:200]}"
                     if resp.status_code in {400, 404}:
                         break
                     continue
-                txt = _extract_gemini_json_text(resp.json())
+                data = resp.json()
+                txt = _extract_gemini_json_text(data) if use_interactions else _extract_generate_content_text(data)
                 if txt:
                     return txt
                 last_err = "Gemini returned empty text"
@@ -389,7 +460,11 @@ async def _call_openrouter(
     choices = data.get("choices") or []
     if not choices:
         raise RuntimeError("OpenRouter returned no choices")
-    return ((choices[0].get("message") or {}).get("content") or "").strip()
+    msg = choices[0].get("message") or {}
+    content = (msg.get("content") or "").strip()
+    if not content:
+        raise RuntimeError("OpenRouter returned empty content")
+    return content
 
 
 async def _call_cloudflare(
@@ -491,12 +566,16 @@ def _build_route_plan(
 
     if prov != "auto":
         plan = [(prov, model_override or default_for(prov))]
-        # Always include gemini-3.5-flash-lite before slower/quota-capped providers!
         for candidate in [
+            ("gemini", "gemini-4-helium"),
+            ("gemini", "gemini-3-flash-preview"),
             ("gemini", "gemini-3.5-flash-lite"),
-            ("gemini", default_for("gemini")),
-            ("abliteration", default_for("abliteration")),
-            ("cloudflare", default_for("cloudflare")),
+            ("gemini", "gemini-3.1-flash-lite"),
+            ("gemini", "gemini-3.5-flash"),
+            ("gemini", "gemini-3.8-flash"),
+            ("openrouter", "z-ai/glm-5.3:free"),
+            ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+            ("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
             ("openrouter", default_for("openrouter")),
         ]:
             if candidate not in plan:
@@ -506,51 +585,73 @@ def _build_route_plan(
     mode = (task_mode or "standard").lower().strip()
     if mode == "unrestricted":
         return [
-            ("abliteration", model_override or default_for("abliteration")),
-            ("gemini", default_for("gemini")),
+            ("gemini", model_override or "gemini-4-helium"),
+            ("gemini", "gemini-3-flash-preview"),
             ("gemini", "gemini-3.5-flash-lite"),
-            ("abliteration", "abliterated-model-large-flash-v2"),
-            ("gemini", "gemini-4-neon"),
-            ("openrouter", default_for("openrouter")),
-            ("cloudflare", "@cf/qwen/qwen2.5-coder-32b-instruct"),
+            ("gemini", "gemini-3.1-flash-lite"),
+            ("gemini", "gemini-3.5-flash"),
+            ("gemini", "gemini-3.8-flash"),
+            ("openrouter", "z-ai/glm-5.3:free"),
+            ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+            ("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
         ]
     if mode == "fast_triage":
         return [
+            ("gemini", "gemini-3.1-flash-lite"),
             ("gemini", "gemini-3.5-flash-lite"),
+            ("gemini", "gemini-4-helium"),
+            ("gemini", "gemini-3-flash-preview"),
             ("openrouter", "openrouter/free"),
-            ("abliteration", "abliterated-model-large-flash-v2"),
             ("cloudflare", model_override or default_for("cloudflare")),
         ]
     if mode == "coding":
         return [
-            ("gemini", model_override or "gemini-4-neon"),
+            ("gemini", model_override or "gemini-4-helium"),
+            ("gemini", "gemini-3-flash-preview"),
             ("gemini", "gemini-3.5-flash-lite"),
-            ("abliteration", default_for("abliteration")),
-            ("gemini", "gemini-helium"),
-            ("openrouter", default_for("openrouter")),
-            ("cloudflare", "@cf/qwen/qwen2.5-coder-32b-instruct"),
+            ("gemini", "gemini-3.1-flash-lite"),
+            ("gemini", "gemini-3.5-flash"),
+            ("gemini", "gemini-3.8-flash"),
+            ("gemini", "gemini-4-hydrogen"),
+            ("openrouter", "z-ai/glm-5.3:free"),
+            ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+            ("openrouter", "nvidia/nemotron-3.5-lightning:free"),
+            ("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
+        ]
+    if mode == "writing":
+        return [
+            ("gemini", model_override or "gemini-3.5-flash"),
+            ("gemini", "gemini-4-helium"),
+            ("gemini", "gemini-3-flash-preview"),
+            ("gemini", "gemini-3.5-flash-lite"),
+            ("gemini", "gemini-3.1-flash-lite"),
+            ("openrouter", "z-ai/glm-5.3:free"),
+            ("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
         ]
     if mode == "local":
         return [
             ("freellmapi", model_override or default_for("freellmapi")),
-            ("gemini", "gemini-3.5-flash-lite"),
-            ("openrouter", "openrouter/free"),
+            ("gemini", "gemini-4-helium"),
+            ("gemini", "gemini-3.1-flash-lite"),
         ]
-    # standard (proposals, evaluations, everyday tasks)
+    # standard (proposals, evaluations, critic, everyday tasks)
     return [
-        ("gemini", model_override or default_for("gemini")),
+        ("gemini", model_override or "gemini-4-helium"),
+        ("gemini", "gemini-3.1-flash-lite"),
         ("gemini", "gemini-3.5-flash-lite"),
-        ("abliteration", "abliterated-model-large-flash-v2"),
-        ("openrouter", default_for("openrouter")),
-        ("cloudflare", "@cf/qwen/qwen2.5-coder-32b-instruct"),
+        ("gemini", "gemini-3-flash-preview"),
+        ("gemini", "gemini-3.5-flash"),
+        ("openrouter", "z-ai/glm-5.3:free"),
+        ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+        ("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
     ]
 
 
 PROVIDER_TIMEOUT_SEC = {
     "abliteration": 65.0,
-    "gemini": 55.0,
-    "openrouter": 45.0,
-    "cloudflare": 35.0,
+    "gemini": 95.0,
+    "openrouter": 50.0,
+    "cloudflare": 40.0,
     "freellmapi": 15.0,
 }
 
@@ -560,6 +661,10 @@ _model_cooldown_until: dict[tuple[str, str], float] = {}
 
 def _model_in_cooldown(prov: str, mod: str) -> bool:
     return time.time() < _model_cooldown_until.get((prov, mod), 0.0)
+
+
+def is_model_in_cooldown(prov: str, mod: str) -> bool:
+    return _model_in_cooldown(prov, mod)
 
 
 def _record_model_health(prov: str, mod: str, ok: bool, err_msg: str = "") -> None:
@@ -572,6 +677,12 @@ def _record_model_health(prov: str, mod: str, ok: bool, err_msg: str = "") -> No
     if "402" in low or "insufficient_credits" in low:
         # Out of billing credits -> cool down entire provider for 30m so we don't waste cycles
         _model_cooldown_until[key] = time.time() + 1800.0
+        return
+    if "404" in low or "no longer available" in low:
+        _model_cooldown_until[key] = time.time() + 3600.0
+        return
+    if "503" in low or "high demand" in low:
+        _model_cooldown_until[key] = time.time() + 180.0
         return
     if "429" in low or "rate limit" in low or "daily free allocation" in low or "limit: 0" in low:
         _model_cooldown_until[key] = time.time() + 900.0
@@ -658,9 +769,10 @@ async def generate_ai_response(
     plan = _build_route_plan(task_mode, provider_override, model_override, cfg)
     if (provider_override or "auto").lower().strip() == "auto":
         plan = _apply_adaptive_telemetry_order(plan)
-        active_plan = [p for p in plan if not _model_in_cooldown(p[0], p[1])]
-        if active_plan:
-            plan = active_plan
+    # Skip cooled-down (429/402/404/503) models in 0ms for EVERY call so we never stall behind a rate-limited provider!
+    active_plan = [p for p in plan if not _model_in_cooldown(p[0], p[1])]
+    if active_plan:
+        plan = active_plan
 
     errors: list[str] = []
     for idx, (prov, mod) in enumerate(plan):
@@ -677,7 +789,7 @@ async def generate_ai_response(
                 if not (cfg["gemini_api_key"] or cfg["gemini_api_key_backup"]):
                     raise RuntimeError("not configured")
                 text = await asyncio.wait_for(
-                    _call_gemini_with_backup(prompt, system_instruction, mod),
+                    _call_gemini_with_backup(prompt, system_instruction, mod, temperature),
                     timeout=cap_sec,
                 )
             elif prov == "openrouter":
@@ -753,10 +865,10 @@ async def check_providers_health() -> dict[str, Any]:
         if keys:
             try:
                 txt = await asyncio.wait_for(
-                    _call_gemini_with_backup("Reply OK", "", cfg["gemini_model"] or "gemini-helium"),
+                    _call_gemini_with_backup("Reply OK", "", "gemini-3-flash-preview"),
                     timeout=12.0,
                 )
-                results["gemini"] = {"ok": bool(txt), "detail": f"Live ({len(keys)} key(s), {cfg['gemini_model']})"}
+                results["gemini"] = {"ok": bool(txt), "detail": f"Live ({len(keys)} key(s), gemini-3-flash-preview + 3.5-flash + helium)"}
             except Exception as e:
                 results["gemini"] = {"ok": False, "detail": str(e)[:90]}
         else:

@@ -36,6 +36,7 @@ ALLOWED_ENV_KEYS = {
     "CLOUDFLARE_API_TOKEN",
     "CLOUDFLARE_AI_MODEL",
     "DEVTO_API_KEY",
+    "GITHUB_TOKEN",
     "HEXBRAIN_API_KEY",
     "HEXBRAIN_API_URL",
     "HEXBRAIN_MCP_URL",
@@ -44,6 +45,7 @@ ALLOWED_ENV_KEYS = {
     "TELEGRAM_API_HASH",
     "USER_UPI_ID",
     "USER_PAYEE_NAME",
+    "USD_PAYOUT_RAIL",
     "COINDCX_USDC_BSC",
     "COINDCX_USDC_ERC20",
     "COINDCX_USDT_ERC20",
@@ -188,7 +190,10 @@ def get_runtime_config() -> dict[str, Any]:
     def _get(k: str, default: str = "") -> str:
         return (env.get(k) or os.getenv(k) or default).strip()
 
-    skills_raw = _get("USER_SKILLS", "python,javascript,react,web development,automation,ai,copywriting")
+    skills_raw = _get(
+        "USER_SKILLS",
+        "python,typescript,javascript,react,nextjs,nodejs,go,rust,solidity,web development,automation,ai,copywriting",
+    )
     skills = [s.strip() for s in skills_raw.split(",") if s.strip()]
     try:
         interval = max(30, int(_get("AUTO_SCAN_INTERVAL_SEC", "300") or 300))
@@ -232,6 +237,7 @@ def get_runtime_config() -> dict[str, Any]:
         "telegram_api_hash": _get("TELEGRAM_API_HASH"),
         "user_upi_id": _get("USER_UPI_ID"),
         "user_payee_name": _get("USER_PAYEE_NAME"),
+        "usd_payout_rail": _get("USD_PAYOUT_RAIL", "stripe_connect") or "stripe_connect",
         "coindcx_usdc_bsc": _get("COINDCX_USDC_BSC"),
         "coindcx_usdc_erc20": _get("COINDCX_USDC_ERC20"),
         "coindcx_usdt_erc20": _get("COINDCX_USDT_ERC20"),
@@ -283,12 +289,22 @@ def get_public_config() -> dict[str, Any]:
         "telegram_configured": bool(cfg["telegram_api_id"] and cfg["telegram_api_hash"]),
         "user_upi_id": cfg["user_upi_id"],
         "user_payee_name": cfg["user_payee_name"],
+        "usd_payout_rail": cfg["usd_payout_rail"],
         "coindcx_usdc_bsc": cfg["coindcx_usdc_bsc"],
         "coindcx_usdc_erc20": cfg["coindcx_usdc_erc20"],
         "coindcx_usdt_erc20": cfg["coindcx_usdt_erc20"],
         "coindcx_usdt_bsc": cfg["coindcx_usdt_bsc"],
         "coindcx_eth_erc20": cfg["coindcx_eth_erc20"],
         "coindcx_btc_address": cfg["coindcx_btc_address"],
+        "coindcx_usdc_solana": cfg["extra_addresses"].get(("USDC", "Solana"), ""),
+        "coindcx_sol_address": cfg["extra_addresses"].get(("SOL", "Solana"), ""),
+        "coindcx_usdc_polygon": cfg["extra_addresses"].get(("USDC", "Polygon"), ""),
+        "coindcx_usdt_polygon": cfg["extra_addresses"].get(("USDT", "Polygon"), ""),
+        "coindcx_usdt_trc20": cfg["extra_addresses"].get(("USDT", "TRON TRC-20"), ""),
+        "coindcx_usdc_base": cfg["extra_addresses"].get(("USDC", "Base"), ""),
+        "coindcx_usdc_arbitrum": cfg["extra_addresses"].get(("USDC", "Arbitrum"), ""),
+        "coindcx_usdt_arbitrum": cfg["extra_addresses"].get(("USDT", "Arbitrum"), ""),
+        "github_token_configured": bool(get_github_auth_header()),
         "coindcx_configured": bool(
             cfg["coindcx_usdc_erc20"] or cfg["coindcx_usdc_bsc"] or cfg["coindcx_btc_address"]
         ),
