@@ -2362,17 +2362,24 @@ def _resolve_verified_fork_sync(gh_user: str, repo_slug: str) -> str:
         fork_cmd = ["gh", "repo", "fork", repo_slug, "--clone=false", "--fork-name", target_name]
 
     fk = _run_utf8(fork_cmd, timeout=30)
-    fk_err = ((fk.stderr or "") + (fk.stdout or "")).strip()
+    fk_err = ((fk.stderr or "") + "\n" + (fk.stdout or "")).strip()
     if fk.returncode != 0 and "already exists" not in fk_err.lower():
         raise RuntimeError(f"Fork failed: {fk_err[:220]}")
 
-    for _ in range(4):
+    # Handle renamed upstream repos where GitHub reports `<gh_user>/<old_fork_name> already exists`
+    m_exist = re.search(rf"\b{re.escape(gh_user)}/([a-zA-Z0-9._\-]+)\s+already exists\b", fk_err, re.IGNORECASE)
+    if m_exist:
+        actual_fork = m_exist.group(1).strip()
+        if actual_fork:
+            return actual_fork
+
+    for _ in range(6):
         if _check_fork_state_sync(gh_user, target_name, repo_slug) == "match":
             return target_name
         alt_found = _find_existing_fork_name_sync(gh_user, repo_slug)
         if alt_found:
             return alt_found
-        time.sleep(1.5)
+        time.sleep(2.0)
 
     raise RuntimeError(
         f"Refused to push: could not verify {gh_user}/{target_name} is a fork of {repo_slug}. Wait a few seconds and retry."
