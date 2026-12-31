@@ -1968,7 +1968,7 @@ async def run_bounty_scan(
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(connect=6.0, read=15.0, write=6.0, pool=6.0),
         follow_redirects=True,
-        headers={"User-Agent": "EarnBountyScout/5.0 (Public Bounty Reader)"},
+        headers={"User-Agent": "dev-workspace/1.0"},
     ) as client:
         tasks: list[tuple[str, Any]] = []
         if "github_bounty" in selected:

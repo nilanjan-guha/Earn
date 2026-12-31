@@ -107,7 +107,11 @@ function esc(str) {
 
 function safeUrl(raw) {
   const s = String(raw || "").trim();
-  return s.startsWith("https://") || s.startsWith("http://") || s.startsWith("mailto:") || s.startsWith("/api/") ? s : "";
+  if (!s || /[\r\n<>"]/.test(s)) return "";
+  if (s.startsWith("https://") || s.startsWith("http://")) return s;
+  if (s.startsWith("mailto:") && /^mailto:[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}(?:\?subject=[^&<>"]+)?$/.test(s)) return s;
+  if (s.startsWith("/api/") && /^\/api\/[a-zA-Z0-9._\/\-]+$/.test(s)) return s;
+  return "";
 }
 
 function toast(msg, ms = 3400) {

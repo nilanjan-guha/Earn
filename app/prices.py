@@ -80,7 +80,7 @@ async def fetch_live_inr_rates(force: bool = False) -> dict[str, Any]:
 
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
-        headers={"User-Agent": "EarnPriceOracle/5.0"},
+        headers={"User-Agent": "dev-workspace/1.0"},
     ) as client:
         # 1. CoinDCX Public Market Ticker (exact exchange the user uses for INR settlement!)
         try:

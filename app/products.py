@@ -100,6 +100,11 @@ async def generate_new_micro_product(
     html_code = m.group(1).strip() if m else raw
     if "<html" not in html_code.lower():
         raise RuntimeError("AI did not return a valid HTML micro-product — please retry.")
+    # Security sanitize AI-generated product HTML: strip external CDN scripts, frames, and local API hooks
+    html_code = re.sub(r"<script\b[^>]*\bsrc\s*=\s*['\"]?https?://[^>]*>[\s\S]*?</script>", "", html_code, flags=re.IGNORECASE)
+    html_code = re.sub(r"<(?:iframe|object|embed|base)\b[^>]*>[\s\S]*?</(?:iframe|object|embed)>", "", html_code, flags=re.IGNORECASE)
+    html_code = re.sub(r"<(?:iframe|object|embed|base)\b[^>]*/?>", "", html_code, flags=re.IGNORECASE)
+    html_code = re.sub(r"\b(?:https?://(?:127\.0\.0\.1|localhost)(?::\d+)?|/api/[a-z0-9_/\-]+)", "#local-disabled", html_code, flags=re.IGNORECASE)
 
     app_file = prod_dir / "app.html"
     app_file.write_text(html_code + "\n", encoding="utf-8")

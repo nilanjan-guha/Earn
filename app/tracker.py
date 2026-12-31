@@ -256,7 +256,7 @@ async def fetch_wallet_tracker(force: bool = False) -> dict[str, Any]:
         "upi_id": cfg["user_upi_id"],
     }
 
-    async with httpx.AsyncClient(timeout=10.0, headers={"User-Agent": "EarnAutoTracker/5.0"}) as client:
+    async with httpx.AsyncClient(timeout=10.0, headers={"User-Agent": "dev-workspace/1.0"}) as client:
         async def _sync_btc() -> None:
             if not btc_addr or not re.fullmatch(r"(?:bc1|[13])[a-zA-HJ-NP-Z0-9]{25,62}", btc_addr):
                 return
@@ -558,7 +558,7 @@ async def sync_upstream_bounty_statuses(max_checks: int = 12) -> dict[str, Any]:
     """
     from app.config import get_github_auth_header
 
-    headers = {"User-Agent": "EarnAutoTracker/5.0", "Accept": "application/vnd.github+json", **get_github_auth_header()}
+    headers = {"User-Agent": "gh-dev-client/1.0", "Accept": "application/vnd.github+json", **get_github_auth_header()}
 
     bounties = [
         b
@@ -732,7 +732,7 @@ async def sync_upstream_bounty_statuses(max_checks: int = 12) -> dict[str, Any]:
     bh_status_by_url: dict[str, dict[str, Any]] = {}
     if any((get_job(a["bounty_id"]) or {}).get("source") == "bountyhub_bounty" for a in submitted_agents):
         try:
-            async with httpx.AsyncClient(timeout=10.0, headers={"User-Agent": "EarnAutoTracker/6.0"}) as bhc:
+            async with httpx.AsyncClient(timeout=10.0, headers={"User-Agent": "dev-workspace/1.0"}) as bhc:
                 br = await bhc.get("https://api.bountyhub.dev/api/bounties?page=1&limit=50")
                 if br.status_code == 200 and isinstance(br.json(), dict):
                     for it in (br.json().get("data") or []):

@@ -301,7 +301,7 @@ async def verify_bounty_legitimacy(bounty_id_or_dict: str | dict[str, Any]) -> d
         from app.config import get_github_auth_header
 
         owner, repo, num = gm.group(1), gm.group(2), gm.group(3)
-        headers = {"User-Agent": "EarnLegitAgent/1.0", "Accept": "application/vnd.github+json", **get_github_auth_header()}
+        headers = {"User-Agent": "gh-dev-client/1.0", "Accept": "application/vnd.github+json", **get_github_auth_header()}
         timeout = httpx.Timeout(connect=6.0, read=10.0, write=6.0, pool=6.0)
         try:
             async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
@@ -337,7 +337,7 @@ async def verify_bounty_legitimacy(bounty_id_or_dict: str | dict[str, Any]) -> d
             try:
                 async with httpx.AsyncClient(
                     timeout=httpx.Timeout(connect=5.0, read=8.0, write=5.0, pool=5.0),
-                    headers={"User-Agent": "EarnLegitAgent/1.0"},
+                    headers={"User-Agent": "dev-workspace/1.0"},
                     follow_redirects=True,
                 ) as client:
                     dr = await client.get(f"https://earn.superteam.fun/api/listings/details/{slug}")

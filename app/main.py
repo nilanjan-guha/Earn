@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -660,6 +661,8 @@ ALLOWED_LOCAL_ORIGINS = {"http://127.0.0.1:8000", "http://localhost:8000"}
 ALLOWED_LOCAL_HOSTS = {"127.0.0.1:8000", "localhost:8000", "127.0.0.1", "localhost", "testserver"}
 ALLOWED_JOB_STATUSES = {"discovered", "working", "ready_for_review", "submitted", "paid", "failed", "closed_upstream"}
 AGENT_ID_RE_STR = r"^agent_[a-zA-Z0-9]+$"
+LEAD_ID_RE = re.compile(r"^lead_[a-f0-9]{10,20}$")
+PRODUCT_ID_RE = re.compile(r"^prod_[a-z0-9_]{3,48}$")
 
 
 @app.middleware("http")
@@ -674,18 +677,35 @@ async def security_and_cache_middleware(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
-    is_demo = request.url.path.endswith("/demo")
-    is_product_preview = request.url.path.endswith("/preview")
-    is_standalone_preview = request.url.path.endswith("/invoice") or is_demo or is_product_preview
-    cdn_allow = " https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com" if is_demo else ""
-    style_src = f"'self' 'unsafe-inline'{cdn_allow}" if is_standalone_preview else "'self'"
-    script_src = f"'self' 'unsafe-inline'{cdn_allow}" if (is_demo or is_product_preview) else "'self'"
-    font_src = f"font-src 'self' data:{cdn_allow}; " if is_demo else ""
-    response.headers["Content-Security-Policy"] = (
-        f"default-src 'self'; img-src 'self' data: blob:; {font_src}style-src {style_src}; "
-        f"script-src {script_src}; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
-    )
-    if request.url.path == "/" or request.url.path.startswith("/static/"):
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=()"
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+
+    path = request.url.path
+    if path.endswith("/demo"):
+        # Untrusted AI-built client demos run in an opaque sandboxed origin with ZERO local API or outbound network access!
+        response.headers["Content-Security-Policy"] = (
+            "sandbox allow-scripts allow-forms allow-modals; default-src 'none'; "
+            "img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+            "connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'"
+        )
+    elif path.endswith("/preview"):
+        # Offline product previews allow localStorage/print/QR canvas, but ZERO fetch/XHR/network access to local API or internet!
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; img-src 'self' data: blob:; style-src 'unsafe-inline'; "
+            "script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; "
+            "base-uri 'none'; frame-ancestors 'none'; object-src 'none'"
+        )
+    elif path.endswith("/invoice"):
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
+            "script-src 'none'; connect-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'none'"
+        )
+    else:
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; img-src 'self' data: blob:; style-src 'self'; "
+            "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
+        )
+    if path == "/" or path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-store, max-age=0"
     return response
 
@@ -2114,6 +2134,8 @@ async def freelance_add_manual(payload: FreelanceLeadCreateRequest):
 
 @app.post("/api/freelance/{lead_id}/pitch")
 async def freelance_build_pitch(lead_id: str):
+    if not LEAD_ID_RE.fullmatch(lead_id):
+        raise HTTPException(status_code=400, detail="Invalid lead ID format")
     try:
         lead = await build_pitch_and_demo_for_lead(lead_id)
         return {"ok": True, "lead": lead}
@@ -2125,6 +2147,8 @@ async def freelance_build_pitch(lead_id: str):
 
 @app.get("/api/freelance/{lead_id}/demo", response_class=HTMLResponse)
 async def freelance_preview_demo(lead_id: str):
+    if not LEAD_ID_RE.fullmatch(lead_id):
+        raise HTTPException(status_code=400, detail="Invalid lead ID format")
     lead = get_freelance_lead(lead_id)
     if not lead or not lead.get("demo_path"):
         raise HTTPException(status_code=404, detail="Demo not generated yet")
@@ -2136,6 +2160,8 @@ async def freelance_preview_demo(lead_id: str):
 
 @app.post("/api/freelance/{lead_id}/status")
 async def freelance_update_status(lead_id: str, payload: FreelanceStatusRequest):
+    if not LEAD_ID_RE.fullmatch(lead_id):
+        raise HTTPException(status_code=400, detail="Invalid lead ID format")
     if payload.status not in {"new", "pitch_ready", "pitched", "won", "paid", "skipped"}:
         raise HTTPException(status_code=400, detail="Invalid lead status")
     lead = get_freelance_lead(lead_id)
@@ -2180,6 +2206,8 @@ async def products_generate(payload: ProductGenerateRequest):
 
 @app.get("/api/products/{product_id}/preview", response_class=HTMLResponse)
 async def products_preview(product_id: str):
+    if not PRODUCT_ID_RE.fullmatch(product_id):
+        raise HTTPException(status_code=400, detail="Invalid product ID format")
     prod = get_digital_product(product_id)
     if not prod or not prod.get("preview_file"):
         raise HTTPException(status_code=404, detail="Product preview not found")
@@ -2191,6 +2219,8 @@ async def products_preview(product_id: str):
 
 @app.get("/api/products/{product_id}/zip")
 async def products_download_zip(product_id: str):
+    if not PRODUCT_ID_RE.fullmatch(product_id):
+        raise HTTPException(status_code=400, detail="Invalid product ID format")
     prod = get_digital_product(product_id)
     if not prod or not prod.get("bundle_zip_path"):
         raise HTTPException(status_code=404, detail="Product ZIP not found")
@@ -2202,6 +2232,8 @@ async def products_download_zip(product_id: str):
 
 @app.get("/api/products/{product_id}/listing", response_class=PlainTextResponse)
 async def products_get_listing(product_id: str):
+    if not PRODUCT_ID_RE.fullmatch(product_id):
+        raise HTTPException(status_code=400, detail="Invalid product ID format")
     prod = get_digital_product(product_id)
     if not prod or not prod.get("listing_md_path"):
         raise HTTPException(status_code=404, detail="Listing copy not found")
@@ -2213,6 +2245,8 @@ async def products_get_listing(product_id: str):
 
 @app.get("/api/products/{product_id}/launch-posts", response_class=PlainTextResponse)
 async def products_get_launch_posts(product_id: str):
+    if not PRODUCT_ID_RE.fullmatch(product_id):
+        raise HTTPException(status_code=400, detail="Invalid product ID format")
     prod = get_digital_product(product_id)
     if not prod or not prod.get("launch_md_path"):
         raise HTTPException(status_code=404, detail="Launch posts not found")
@@ -2224,6 +2258,8 @@ async def products_get_launch_posts(product_id: str):
 
 @app.post("/api/products/{product_id}/publish")
 async def products_mark_published(product_id: str, payload: ProductPublishRequest):
+    if not PRODUCT_ID_RE.fullmatch(product_id):
+        raise HTTPException(status_code=400, detail="Invalid product ID format")
     prod = get_digital_product(product_id)
     if not prod:
         raise HTTPException(status_code=404, detail="Product not found")
@@ -2235,6 +2271,8 @@ async def products_mark_published(product_id: str, payload: ProductPublishReques
 
 @app.post("/api/products/{product_id}/sale")
 async def products_log_sale(product_id: str, payload: ProductSaleRequest):
+    if not PRODUCT_ID_RE.fullmatch(product_id):
+        raise HTTPException(status_code=400, detail="Invalid product ID format")
     try:
         updated = record_product_sale(product_id, payload.amount_inr, payload.note)
         return {"ok": True, "product": updated}
