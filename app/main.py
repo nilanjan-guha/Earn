@@ -1617,8 +1617,15 @@ async def tracker_sync():
             gr = await sync_gumroad_store()
         except Exception:
             gr = get_cached_gumroad_state()
+    out_rep = None
+    ok_mail, _ = is_outreach_mailbox_ready()
+    if ok_mail:
+        try:
+            out_rep = await sync_outreach_replies()
+        except Exception:
+            out_rep = {"checked": False, "new_replies": 0}
     await asyncio.to_thread(_backfill_bounty_currencies)
-    return {"upstream": res, "wallet": wallet, "prices": prices, "gumroad": gr}
+    return {"upstream": res, "wallet": wallet, "prices": prices, "gumroad": gr, "outreach_replies": out_rep}
 
 
 @app.get("/api/models")
@@ -1778,6 +1785,10 @@ async def update_autopilot_config(payload: AutopilotConfigUpdate):
     if payload.outreach_auto_send_enabled is not None:
         orch.outreach_auto_send_enabled = payload.outreach_auto_send_enabled
         set_autopilot_setting("outreach_auto_send_enabled", "1" if payload.outreach_auto_send_enabled else "0")
+        if orch.outreach_auto_send_enabled:
+            ok_mail, _ = is_outreach_mailbox_ready()
+            if ok_mail:
+                asyncio.create_task(auto_send_ready_outreach(max_count=2))
     if payload.daily_pr_cap is not None:
         orch.daily_pr_cap = max(0, min(200, int(payload.daily_pr_cap)))
         set_autopilot_setting("daily_pr_cap", str(orch.daily_pr_cap))

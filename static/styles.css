@@ -224,6 +224,8 @@ a:hover { text-decoration: underline; }
 }
 .workspace.focus-intel .pane-bounties { display: none; }
 .workspace.focus-intel .pane-intel { height: auto; min-height: calc(100vh - 210px); }
+.workspace.hide-subtabs .pane-intel > .pane-head { display: none; }
+.modal-foot { display: flex; justify-content: flex-end; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 .outreach-metrics {
   display: grid;

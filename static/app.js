@@ -523,8 +523,20 @@ function setEngineMode(mode) {
   const stats = document.querySelector(".stats-bar");
   const focusIntel = ["b", "c", "logs"].includes(activeEngineMode);
   ws?.classList.toggle("focus-intel", focusIntel);
+  // Hide redundant inner sub-tab bar when focused directly on Engine B or Engine C!
+  ws?.classList.toggle("hide-subtabs", activeEngineMode === "b" || activeEngineMode === "c");
   ov?.classList.toggle("hidden", activeEngineMode !== "all");
   stats?.classList.toggle("hidden", activeEngineMode === "b" || activeEngineMode === "logs");
+
+  // Show only relevant inner sub-tabs for Engine A vs Logs
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    const t = btn.dataset.tab;
+    let show = true;
+    if (activeEngineMode === "a") show = t === "earnings" || t === "failed";
+    else if (activeEngineMode === "logs") show = t === "logs" || t === "models" || t === "memory";
+    btn.classList.toggle("hidden", !show);
+  });
+
   if (activeEngineMode === "a") switchTab("earnings");
   else if (activeEngineMode === "b") switchTab("gigs");
   else if (activeEngineMode === "c") switchTab("products");
@@ -997,7 +1009,21 @@ function renderClientGigsTab() {
     autoSendBtn.className = sc.outreach_auto_send_enabled ? "btn xs emerald" : "btn xs";
   }
   if (dashBox) {
+    const setupBanner = !cfg.outreach_mailbox_configured
+      ? `
+        <div class="intel-card card-needs-human">
+          <div class="intel-title">
+            <span>Why 0 Mails Sent? Add 1 Separate Outreach Email (Personal Gmail Protected)</span>
+            <button type="button" class="btn xs btn-blink amber" id="btn-inline-open-setup">Connect Separate Mailbox</button>
+          </div>
+          <div class="intel-detail">
+            <strong>${os.demos_built || 0} anonymous demos</strong> are already built and ready, but Auto-Send is safely paused so nothing goes out from your personal Gmail. Click <strong>Connect Separate Mailbox</strong> once — Auto-Send &amp; IMAP Reply Sync start automatically!
+          </div>
+        </div>
+      `
+      : "";
     dashBox.innerHTML = `
+      ${setupBanner}
       <div class="outreach-metrics">
         <div class="outreach-kpi"><div class="lbl">Mails Sent</div><div class="val">${os.mails_sent || 0} <span class="kpi-note">(${os.sent_today || 0}/${cfg.outreach_daily_email_cap || 5} today)</span></div></div>
         <div class="outreach-kpi ${(os.total_replies || 0) > 0 ? "replied" : ""}"><div class="lbl">Replies Received</div><div class="val">${os.total_replies || 0} <span class="kpi-note">(${os.leads_replied || 0} clients)</span></div></div>
@@ -1006,6 +1032,9 @@ function renderClientGigsTab() {
         <div class="outreach-kpi"><div class="lbl">Anonymous Persona</div><div class="val val-compact">${esc(cfg.outreach_brand_name || "DevCraft Studio")} · <span class="kpi-note-accent">${esc(cfg.public_demo_provider || "Local Preview")}</span></div></div>
       </div>
     `;
+    document.getElementById("btn-inline-open-setup")?.addEventListener("click", () => {
+      document.getElementById("btn-toggle-outreach-setup")?.click();
+    });
   }
   if (cntEl) cntEl.textContent = String(leads.length);
   if (sumEl) {
@@ -1046,13 +1075,12 @@ function renderClientGigsTab() {
           <div class="card-actions">
             <span class="repo-tag">${esc(l.demo_summary || l.source)}</span>
             <div class="action-group">
-              ${!hasPitch ? `<button type="button" class="btn xs primary" data-build-pitch="${esc(l.id)}">Build Anonymous Demo</button>` : `<button type="button" class="btn xs" data-copy-lead-pitch="${esc(l.id)}">Copy Pitch</button>`}
+              ${!hasPitch ? `<button type="button" class="btn xs primary" data-build-pitch="${esc(l.id)}">Build Demo</button>` : ""}
               ${clientPreviewUrl ? `<a class="btn xs primary" href="${esc(clientPreviewUrl)}" target="_blank" rel="noopener noreferrer">Preview as Client ↗</a>` : ""}
-              ${l.demo_path && cfg.public_demo_host_configured && !pubUrl ? `<button type="button" class="btn xs" data-pub-demo="${esc(l.id)}">Publish Public Link</button>` : ""}
-              ${email && hasPitch && !l.sent_at && cfg.outreach_mailbox_configured ? `<button type="button" class="btn xs btn-blink emerald" data-send-smtp-lead="${esc(l.id)}">Send Anonymous Mail</button>` : ""}
-              ${sepComposeUrl && !l.sent_at ? `<a class="btn xs ${isReady && !cfg.outreach_mailbox_configured ? "emerald" : ""}" href="${esc(sepComposeUrl)}" target="_blank" rel="noopener noreferrer">${email ? "Separate Gmail ↗" : "Open Gig ↗"}</a>` : ""}
-              ${isReady && !l.sent_at ? `<button type="button" class="btn xs" data-lead-status="${esc(l.id)}" data-new-st="pitched">Mark Sent ✓</button>` : ""}
-              ${l.status !== "paid" ? `<button type="button" class="btn xs emerald" data-lead-paid="${esc(l.id)}">Paid ₹</button>` : `<span class="pill green">PAID &check;</span>`}
+              ${l.demo_path && cfg.public_demo_host_configured && !pubUrl ? `<button type="button" class="btn xs" data-pub-demo="${esc(l.id)}">Publish Link</button>` : ""}
+              ${email && hasPitch && !l.sent_at && cfg.outreach_mailbox_configured ? `<button type="button" class="btn xs btn-blink emerald" data-send-smtp-lead="${esc(l.id)}">Send Now</button>` : ""}
+              ${(l.sent_at || isReplied) && l.status !== "paid" ? `<button type="button" class="btn xs emerald" data-lead-paid="${esc(l.id)}">Log Paid ₹</button>` : ""}
+              ${l.status === "paid" ? `<span class="pill green">PAID &check;</span>` : ""}
             </div>
           </div>
         </div>
@@ -1294,13 +1322,11 @@ function renderProductsTab() {
           <div class="card-actions">
             <div class="action-group">
               <a class="btn xs primary" href="/api/products/${esc(p.id)}/preview" target="_blank" rel="noopener noreferrer">Live Preview ↗</a>
-              <a class="btn xs" href="/api/products/${esc(p.id)}/zip" target="_blank" rel="noopener noreferrer">Download ZIP</a>
-              <button type="button" class="btn xs" data-copy-prod-text="/api/products/${esc(p.id)}/listing" data-copy-lbl="Gumroad Listing">Copy Listing</button>
-              <button type="button" class="btn xs" data-copy-prod-text="/api/products/${esc(p.id)}/launch-posts" data-copy-lbl="Launch Posts">Copy Launch Posts</button>
+              <a class="btn xs" href="/api/products/${esc(p.id)}/zip" target="_blank" rel="noopener noreferrer">ZIP</a>
               ${state?.gumroad?.connected && isBuilt ? `<button type="button" class="btn xs btn-blink emerald" data-gumroad-publish="${esc(p.id)}">Attach Files &amp; Publish Live via MCP ✓</button>` : ""}
-              ${state?.gumroad?.connected && !isBuilt ? `<button type="button" class="btn xs primary" data-gumroad-draft="${esc(p.id)}">Push New Draft</button>` : ""}
-              ${isBuilt && !state?.gumroad?.connected ? `<button type="button" class="btn xs btn-blink emerald" data-pub-prod="${esc(p.id)}">Mark Published ✓</button>` : ""}
-              <button type="button" class="btn xs emerald" data-sale-prod="${esc(p.id)}" data-sale-def="${Math.round(p.price_inr)}">+ Log Sale ₹</button>
+              ${!isBuilt ? `<button type="button" class="btn xs" data-copy-prod-text="/api/products/${esc(p.id)}/launch-posts" data-copy-lbl="Launch Posts">Copy Launch Posts</button>` : ""}
+              ${isBuilt && !state?.gumroad?.connected ? `<button type="button" class="btn xs" data-copy-prod-text="/api/products/${esc(p.id)}/listing" data-copy-lbl="Gumroad Listing">Copy Listing</button>` : ""}
+              ${!isBuilt ? `<button type="button" class="btn xs emerald" data-sale-prod="${esc(p.id)}" data-sale-def="${Math.round(p.price_inr)}">+ Log Sale ₹</button>` : ""}
             </div>
           </div>
         </div>
@@ -2676,7 +2702,14 @@ document.getElementById("outreach-setup-form")?.addEventListener("submit", async
       }),
     });
     document.getElementById("outreach-setup-form")?.classList.add("hidden");
-    toast("Anonymous Outreach Mailbox & Public Demo Host saved!");
+    // Auto-enable Auto-Send & trigger immediate reply sync + send sweep when a valid separate mailbox is saved!
+    if (fromEmail && (v("out-smtp-pass") || state?.config?.outreach_mailbox_configured)) {
+      await api("/api/autopilot/config", { method: "POST", body: JSON.stringify({ outreach_auto_send_enabled: true }) });
+      toast("Separate Mailbox saved! Auto-Send ON — starting autonomous send & IMAP reply sync...", 5500);
+      await api("/api/outreach/sync-replies", { method: "POST" }).catch(() => {});
+    } else {
+      toast("Anonymous Outreach settings saved!");
+    }
     await refresh();
   } catch (err) {
     toast(`Save error: ${err.message}`, 5000);
@@ -2923,13 +2956,15 @@ document.getElementById("btn-sync-tracker")?.addEventListener("click", async (e)
     const res = await api("/api/tracker/sync", { method: "POST" });
     const chains = res.wallet?.chains_synced ?? 0;
     const prs = res.upstream?.prs_tracked ?? 0;
-    toast(`Synced ${chains}/8 chains + live INR rates + ${prs} PR(s)!`, 4500);
+    const grSales = res.gumroad?.total_sales_count ?? 0;
+    const rep = res.outreach_replies?.new_replies ?? 0;
+    toast(`Synced ${chains}/8 chains · ${prs} PRs · ${grSales} Gumroad sales · ${rep} new client replies!`, 4500);
     await refresh();
   } catch (err) {
     toast(`Sync error: ${err.message}`);
   } finally {
     btn.disabled = false;
-    btn.textContent = "Sync 8-Chain";
+    btn.textContent = "Sync All";
   }
 });
 

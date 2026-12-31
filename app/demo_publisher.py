@@ -79,8 +79,16 @@ def scrub_personal_identity(text: str, cfg: dict[str, Any] | None = None) -> str
             out = re.sub(re.escape(tok), "", out, flags=re.IGNORECASE)
         else:
             out = re.sub(rf"\b{re.escape(tok)}\b", brand, out, flags=re.IGNORECASE)
-    # Remove any empty parentheses left after stripping a GitHub link e.g. "()"
+    # Remove dangling phrases left behind after stripping GitHub/personal references
+    out = re.sub(
+        r"(?:You can (?:view|see|check) (?:my|our) work at|Check out (?:my|our) GitHub at|My GitHub is)\s*[.,;:]?\s*",
+        "",
+        out,
+        flags=re.IGNORECASE,
+    )
+    out = re.sub(rf"\bI['’]?m\s+{re.escape(brand)}\b", f"We are {brand}", out, flags=re.IGNORECASE)
     out = re.sub(r"\(\s*\)", "", out)
+    out = re.sub(r"\s+([.,;:!?])", r"\1", out)
     out = re.sub(r"[A-Za-z]:\\(?:Users|Nagarro)\\[^\s'\"<>]+", "", out, flags=re.IGNORECASE)
     return re.sub(r"[ \t]{2,}", " ", out).strip()
 

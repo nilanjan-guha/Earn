@@ -22,27 +22,16 @@
     </div>
     <div class="top-controls">
       <button id="btn-autopilot-toggle" type="button" class="pill green clickable"
-        title="Toggle autonomous 24/7 scanning and solving">
+        title="Toggle autonomous 24/7 scanning, solving, and syncing">
         <span id="autopilot-dot" class="dot pulse"></span>
         <span id="autopilot-text">Auto ON</span>
       </button>
-      <button id="btn-autopr-toggle" type="button" class="pill violet clickable"
-        title="10-gate autonomous PR submission (Critic >= 85, legit verified, daily cap)">
-        <span id="autopr-text">Auto-PR: ON</span>
-      </button>
-      <button id="btn-autoclaim-toggle" type="button" class="pill clickable"
-        title="Auto-post /attempt or /try on eligible escrowed GitHub issues">
-        <span id="autoclaim-text">Auto-Claim: OFF</span>
-      </button>
       <button id="btn-escrow-toggle" type="button" class="pill green clickable"
-        title="Engine A: Focus solving & Auto-PR strictly on verified escrowed bounties (Opire / BountyHub / LEGIT_ESCROWED)">
+        title="Engine A: Focus solving & Auto-PR strictly on verified escrowed bounties">
         <span id="escrow-text">Escrow-Only: ON</span>
       </button>
-      <button id="btn-scan-now" type="button" class="btn sm">Scan All</button>
-      <button id="btn-next-batch" type="button" class="btn primary sm">Solve 2</button>
-      <button id="btn-sync-tracker" type="button" class="btn sm">Sync 8-Chain</button>
-      <button id="btn-notify-toggle" type="button" class="btn sm"
-        title="Enable desktop popup notifications when your 1 click is needed">🔔 Alerts</button>
+      <button id="btn-sync-tracker" type="button" class="btn sm primary"
+        title="Sync 8-Chain Wallets + GitHub PRs + Gumroad MCP + Outreach Replies">Sync All</button>
       <button id="btn-open-settings" type="button" class="btn sm">Settings</button>
       <button id="btn-stop-server" type="button" class="btn rose sm">Stop</button>
     </div>
@@ -207,9 +196,7 @@
             <span id="gigs-summary-line" class="kpi-sub">Engine B: Anonymous Studio Demos + Separate Mailbox Auto-Send &amp; IMAP Reply Tracker</span>
             <div class="action-group">
               <button id="btn-outreach-autosend" type="button" class="btn xs">Auto-Send: OFF</button>
-              <button id="btn-sync-replies" type="button" class="btn xs violet">Check Replies</button>
               <button id="btn-toggle-outreach-setup" type="button" class="btn xs amber">Mailbox &amp; Host Setup</button>
-              <button id="btn-scan-gigs" type="button" class="btn xs primary">Scan Gigs</button>
               <button id="btn-toggle-add-gig" type="button" class="btn xs emerald">+ Paste Brief</button>
             </div>
           </div>
@@ -397,6 +384,11 @@
         <div class="modal-note">Receive-only deposit addresses only — NEVER enter private keys, seed phrases, OTPs, or
           UPI PINs.</div>
         <div class="modal-foot">
+          <button id="btn-scan-now" type="button" class="btn sm">Scan Now</button>
+          <button id="btn-next-batch" type="button" class="btn sm">Solve Batch</button>
+          <button id="btn-autopr-toggle" type="button" class="pill violet clickable"><span id="autopr-text">Auto-PR: ON</span></button>
+          <button id="btn-autoclaim-toggle" type="button" class="pill clickable"><span id="autoclaim-text">Auto-Claim: ON</span></button>
+          <button id="btn-notify-toggle" type="button" class="btn sm">Alerts</button>
           <button type="submit" class="btn emerald sm">Save Settings</button>
         </div>
       </form>
