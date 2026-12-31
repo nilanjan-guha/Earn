@@ -114,6 +114,7 @@ def _run_utf8(
     cmd: list[str],
     timeout: int = 20,
     env: dict[str, str] | None = None,
+    cwd: Path | str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a subprocess with strict UTF-8 decoding (prevents Windows cp1252 UnicodeDecodeError crashes)."""
     proc_env = dict(env if env is not None else os.environ)
@@ -127,6 +128,7 @@ def _run_utf8(
         errors="replace",
         timeout=timeout,
         env=proc_env,
+        cwd=str(cwd) if cwd is not None else None,
     )
 
 

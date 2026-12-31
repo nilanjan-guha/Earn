@@ -283,6 +283,15 @@
     color: #0f172a;
   }
   .inv-notes { margin-top: 18px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--border); padding-top: 12px; }
+  .col-right { text-align: right; }
+  .mt-12 { margin-top: 12px; }
+  .sub-muted { font-size: 12.5px; color: var(--muted); }
+  .party-name { font-weight: 700; font-size: 14.5px; }
+  .party-mode { font-weight: 700; }
+  .upi-heading { font-weight: 800; font-size: 14px; color: #0f766e; }
+  .upi-hint { font-size: 12px; color: #475569; }
+  .hist-empty { font-size: 12px; color: var(--muted); }
+  .is-hidden { display: none; }
   @media print {
     body { background: #fff; }
     .no-print { display: none !important; }
@@ -312,52 +321,52 @@
         <h2>1. Your Business &amp; UPI Details</h2>
       </div>
       <div class="grid2">
-        <div class="field"><label>Your Name / Studio</label><input id="seller-name" value="Your Studio / Name" placeholder="e.g. Studio / Freelancer Name" /></div>
-        <div class="field"><label>UPI ID (GPay/PhonePe/Paytm)</label><input id="seller-upi" value="yourname@okaxis" placeholder="name@okicici" /></div>
+        <div class="field"><label for="seller-name">Your Name / Studio</label><input id="seller-name" value="Your Studio / Name" placeholder="e.g. Studio / Freelancer Name" /></div>
+        <div class="field"><label for="seller-upi">UPI ID (GPay/PhonePe/Paytm)</label><input id="seller-upi" value="yourname@okaxis" placeholder="name@okicici" /></div>
       </div>
       <div class="grid2">
-        <div class="field"><label>GSTIN (Optional)</label><input id="seller-gst" placeholder="Leave blank if Non-GST" /></div>
-        <div class="field"><label>Phone / Email</label><input id="seller-contact" placeholder="+91 98xxx / email" /></div>
+        <div class="field"><label for="seller-gst">GSTIN (Optional)</label><input id="seller-gst" placeholder="Leave blank if Non-GST" /></div>
+        <div class="field"><label for="seller-contact">Phone / Email</label><input id="seller-contact" placeholder="+91 98xxx / email" /></div>
       </div>
-      <label class="qr-opt">
+      <label class="qr-opt" for="qr-include-amt">
         <input type="checkbox" id="qr-include-amt" />
         <span>Pre-fill exact ₹ amount inside QR (keep OFF for personal UPI above ₹2,000)</span>
       </label>
 
       <h2>2. Client &amp; Invoice Meta</h2>
       <div class="grid2">
-        <div class="field"><label>Client Name / Company</label><input id="client-name" value="Sample Client Pvt Ltd" placeholder="Client or Company Name" /></div>
-        <div class="field"><label>Client WhatsApp (with 91)</label><input id="client-phone" placeholder="919876543210" /></div>
+        <div class="field"><label for="client-name">Client Name / Company</label><input id="client-name" value="Sample Client Pvt Ltd" placeholder="Client or Company Name" /></div>
+        <div class="field"><label for="client-phone">Client WhatsApp (with 91)</label><input id="client-phone" placeholder="919876543210" /></div>
       </div>
       <div class="grid2">
-        <div class="field"><label>Invoice #</label><input id="inv-no" value="INV-2026-001" /></div>
-        <div class="field"><label>Invoice Date</label><input id="inv-date" type="date" /></div>
+        <div class="field"><label for="inv-no">Invoice #</label><input id="inv-no" value="INV-2026-001" placeholder="INV-2026-001" title="Invoice Number" /></div>
+        <div class="field"><label for="inv-date">Invoice Date</label><input id="inv-date" type="date" title="Invoice Date" /></div>
       </div>
       <div class="grid2">
         <div class="field">
-          <label>Tax Mode</label>
-          <select id="tax-mode">
+          <label for="tax-mode">Tax Mode</label>
+          <select id="tax-mode" title="Tax Mode">
             <option value="none">Non-GST Freelance (0%)</option>
             <option value="cgst_sgst">Intra-State GST (CGST + SGST)</option>
             <option value="igst">Inter-State GST (IGST)</option>
           </select>
         </div>
-        <div class="field"><label>GST Rate (%)</label><input id="gst-rate" type="number" value="18" min="0" max="28" /></div>
+        <div class="field"><label for="gst-rate">GST Rate (%)</label><input id="gst-rate" type="number" value="18" min="0" max="28" placeholder="18" title="GST Rate Percentage" /></div>
       </div>
 
       <h2>3. Line Items</h2>
       <div class="item-cols">
         <span>Item / Service</span>
-        <span style="text-align:right">Qty</span>
-        <span style="text-align:right">Rate (₹)</span>
+        <span class="col-right">Qty</span>
+        <span class="col-right">Rate (₹)</span>
         <span></span>
       </div>
       <div id="items-editor"></div>
       <button type="button" class="btn light sm" id="btn-add-item">+ Add Line Item</button>
 
-      <div class="field" style="margin-top:12px">
-        <label>Notes / Bank / SAC Code</label>
-        <textarea id="inv-notes" rows="2">SAC 998314 (IT Consulting & Software Development). Thank you for your business!</textarea>
+      <div class="field mt-12">
+        <label for="inv-notes">Notes / Bank / SAC Code</label>
+        <textarea id="inv-notes" rows="2" placeholder="Payment notes, bank details, or SAC code" title="Invoice Notes">SAC 998314 (IT Consulting & Software Development). Thank you for your business!</textarea>
       </div>
 
       <h2>Saved Invoice Log (<span id="hist-count">0</span>)</h2>
@@ -369,7 +378,7 @@
         <div>
           <span class="inv-badge" id="p-tax-badge">FREELANCE INVOICE</span>
           <h1 class="inv-title" id="p-seller-name">Your Studio / Name</h1>
-          <div style="font-size:12.5px;color:#64748b" id="p-seller-sub"></div>
+          <div class="sub-muted" id="p-seller-sub"></div>
         </div>
         <div class="inv-meta">
           <div><strong>Invoice #:</strong> <span id="p-inv-no">INV-2026-001</span></div>
@@ -381,13 +390,13 @@
       <div class="inv-parties">
         <div class="party-box">
           <div class="party-label">Bill To</div>
-          <div style="font-weight:700;font-size:14.5px" id="p-client-name">Sample Client Pvt Ltd</div>
-          <div style="color:#64748b;font-size:12.5px" id="p-client-phone"></div>
+          <div class="party-name" id="p-client-name">Sample Client Pvt Ltd</div>
+          <div class="sub-muted" id="p-client-phone"></div>
         </div>
         <div class="party-box">
           <div class="party-label">Payment Mode</div>
-          <div style="font-weight:700">Instant UPI (Zero Fee)</div>
-          <div style="color:#64748b;font-size:12.5px">Scan QR using Google Pay, PhonePe, Paytm, or BHIM</div>
+          <div class="party-mode">Instant UPI (Zero Fee)</div>
+          <div class="sub-muted">Scan QR using Google Pay, PhonePe, Paytm, or BHIM</div>
         </div>
       </div>
 
@@ -402,17 +411,17 @@
         <div class="upi-card">
           <canvas id="qr-canvas" width="150" height="150"></canvas>
           <div>
-            <div style="font-weight:800;font-size:14px;color:#0f766e">Scan &amp; Pay via UPI</div>
+            <div class="upi-heading">Scan &amp; Pay via UPI</div>
             <div class="upi-id-pill" id="p-upi-id">yourname@okaxis</div>
-            <div style="font-size:12px;color:#475569" id="p-upi-hint">Pay <strong id="p-upi-amt">₹0.00</strong> via GPay / PhonePe / Paytm.</div>
+            <div class="upi-hint" id="p-upi-hint">Pay <strong id="p-upi-amt">₹0.00</strong> via GPay / PhonePe / Paytm.</div>
             <div class="upi-warn no-print" id="p-upi-warn">Sample UPI ID! Enter your real UPI ID on the left before scanning.</div>
           </div>
         </div>
         <div class="totals-box">
           <div class="tot-row"><span>Subtotal</span><strong id="p-sub">₹0.00</strong></div>
-          <div class="tot-row" id="row-cgst" style="display:none"><span id="lbl-cgst">CGST</span><span id="p-cgst">₹0.00</span></div>
-          <div class="tot-row" id="row-sgst" style="display:none"><span id="lbl-sgst">SGST</span><span id="p-sgst">₹0.00</span></div>
-          <div class="tot-row" id="row-igst" style="display:none"><span id="lbl-igst">IGST</span><span id="p-igst">₹0.00</span></div>
+          <div class="tot-row is-hidden" id="row-cgst"><span id="lbl-cgst">CGST</span><span id="p-cgst">₹0.00</span></div>
+          <div class="tot-row is-hidden" id="row-sgst"><span id="lbl-sgst">SGST</span><span id="p-sgst">₹0.00</span></div>
+          <div class="tot-row is-hidden" id="row-igst"><span id="lbl-igst">IGST</span><span id="p-igst">₹0.00</span></div>
           <div class="tot-row tot-grand"><span>Total Due</span><span id="p-grand">₹0.00</span></div>
         </div>
       </div>
@@ -683,7 +692,7 @@ function renderHistory() {
           <strong>${escHtml(fmtRs(h.total))}</strong>
         </div>
       `).join("")
-    : `<div style="font-size:12px;color:#64748b">No saved invoices yet. Click Save &amp; Print PDF to record.</div>`;
+    : `<div class="hist-empty">No saved invoices yet. Click Save &amp; Print PDF to record.</div>`;
 }
 
 function renderInvoice() {
@@ -721,9 +730,9 @@ function renderInvoice() {
   `).join("");
 
   document.getElementById("p-sub").textContent = fmtRs(sub);
-  document.getElementById("row-cgst").style.display = taxMode === "cgst_sgst" ? "flex" : "none";
-  document.getElementById("row-sgst").style.display = taxMode === "cgst_sgst" ? "flex" : "none";
-  document.getElementById("row-igst").style.display = taxMode === "igst" ? "flex" : "none";
+  document.getElementById("row-cgst").classList.toggle("is-hidden", taxMode !== "cgst_sgst");
+  document.getElementById("row-sgst").classList.toggle("is-hidden", taxMode !== "cgst_sgst");
+  document.getElementById("row-igst").classList.toggle("is-hidden", taxMode !== "igst");
   document.getElementById("lbl-cgst").textContent = `CGST (${gstRate / 2}%)`;
   document.getElementById("lbl-sgst").textContent = `SGST (${gstRate / 2}%)`;
   document.getElementById("lbl-igst").textContent = `IGST (${gstRate}%)`;
