@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+from urllib.parse import quote
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -1253,7 +1254,7 @@ async def get_state(status: str = "all", source: str = "all"):
             subj = str(lead.get("pitch_subject") or f"Quick prototype for {lead.get('company')}")
             pitch_txt = str(lead.get("pitch_text") or "")
             send_href = (
-                f"mailto:{email}?subject={subj}"
+                f"mailto:{email}?subject={quote(subj)}"
                 if email
                 else str(lead.get("url") or "")
             )

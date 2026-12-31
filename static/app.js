@@ -11,6 +11,8 @@ let logQuery = "";
 let pinLogTop = true;
 let providerHealth = null;
 let desktopAlertsEnabled = false;
+let busyActions = 0;
+let hasRenderedOnce = false;
 const notifiedActionKeys = new Set();
 const localDismissedActions = new Set();
 const openPatches = new Set();
@@ -109,7 +111,7 @@ function safeUrl(raw) {
   const s = String(raw || "").trim();
   if (!s || /[\r\n<>"]/.test(s)) return "";
   if (s.startsWith("https://") || s.startsWith("http://")) return s;
-  if (s.startsWith("mailto:") && /^mailto:[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}(?:\?subject=[^&<>"]+)?$/.test(s)) return s;
+  if (s.startsWith("mailto:") && /^mailto:[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}(?:\?subject=[^<>"]+)?$/.test(s)) return s;
   if (s.startsWith("/api/") && /^\/api\/[a-zA-Z0-9._\/\-]+$/.test(s)) return s;
   return "";
 }
@@ -464,19 +466,123 @@ function renderHumanActionCenter(actions, scanner) {
     btn.addEventListener("click", async () => {
       const key = btn.dataset.dismissAction || "";
       if (!key) return;
-      localDismissedActions.add(key);
-      render();
-      await api("/api/actions/dismiss", {
-        method: "POST",
-        body: JSON.stringify({
-          action_key: key,
-          bounty_id: btn.dataset.dismissBounty || "",
-          agent_id: btn.dataset.dismissAgent || "",
-          kind: btn.dataset.dismissKind || "",
-        }),
-      });
-      toast("Click confirmed — stopped blinking & moved to Live Tracked Progress!");
-      await refresh();
+      busyActions++;
+      try {
+        localDismissedActions.add(key);
+        render();
+        await api("/api/actions/dismiss", {
+          method: "POST",
+          body: JSON.stringify({
+            action_key: key,
+            bounty_id: btn.dataset.dismissBounty || "",
+            agent_id: btn.dataset.dismissAgent || "",
+            kind: btn.dataset.dismissKind || "",
+          }),
+        });
+        toast("Click confirmed — stopped blinking & moved to Live Tracked Progress!");
+        await refresh();
+      } catch (err) {
+        localDismissedActions.delete(key);
+        toast(`Error: ${err.message}`, 4500);
+      } finally {
+        busyActions = Math.max(0, busyActions - 1);
+      }
+    });
+  });
+}
+
+function switchTab(tabName) {
+  activeTab = tabName || "earnings";
+  document.querySelectorAll(".tab-btn").forEach((b) => {
+    const on = b.dataset.tab === activeTab;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  ["earnings", "gigs", "products", "failed", "logs", "models", "memory"].forEach((t) => {
+    document.getElementById(`panel-${t}`)?.classList.toggle("hidden", activeTab !== t);
+  });
+  document.getElementById("log-tools-wrap")?.classList.toggle("hidden", activeTab !== "logs");
+}
+
+function renderEnginesOverview() {
+  const el = document.getElementById("engines-overview");
+  if (!el || !state) return;
+  const sc = state.scanner || {};
+  const ep = state.earnings_pipeline || {};
+  const prs = Array.isArray(state.submitted_prs) ? state.submitted_prs : [];
+  const leads = Array.isArray(state.freelance_leads) ? state.freelance_leads : [];
+  const prods = Array.isArray(state.digital_products) ? state.digital_products : [];
+  const logs = Array.isArray(state.logs) ? state.logs : [];
+
+  const readyLeads = leads.filter((l) => l.status === "pitch_ready").length;
+  const emailLeads = leads.filter((l) => String(l.contact_email || "").trim()).length;
+  const flagship = prods[0] || null;
+  const prodRev = prods.reduce((s, p) => s + Number(p.revenue_inr || 0), 0);
+  const prodSales = prods.reduce((s, p) => s + Number(p.sales_count || 0), 0);
+  const latestLog = logs[0] || null;
+  const latestTs = latestLog?.created_at ? String(latestLog.created_at).slice(11, 19) : "";
+
+  el.innerHTML = `
+    <div class="engine-card ${sc.solving_batch || sc.scanning ? "active-glow" : ""}">
+      <div class="engine-top">
+        <span>Engine A · Escrow Bounties &amp; PRs</span>
+        <span class="pill ${sc.escrow_only_mode ? "green" : "blue"}">${sc.escrow_only_mode ? "ESCROW ONLY" : "ALL CODE"}</span>
+      </div>
+      <div class="engine-stats">
+        <strong>${prs.length}</strong> live open PRs · <strong>${fmtInr(ep.active_prs_pipeline_inr || 0)}</strong> active pipeline · Auto-PRs today: <strong>${sc.daily_prs_submitted || 0}/${fmtCap(sc.daily_pr_cap)}</strong>
+      </div>
+      <div class="engine-actions">
+        <button type="button" class="btn xs primary" data-ov-tab="earnings">View PRs &amp; Tracker</button>
+        <button type="button" class="btn xs" data-ov-tab="failed">Failed (${(state.failed_diagnostics || []).filter((x) => x.can_auto_heal).length})</button>
+        <button type="button" class="btn xs emerald" data-ov-act="solve">Solve Next</button>
+      </div>
+    </div>
+
+    <div class="engine-card ${readyLeads > 0 ? "active-glow" : ""}">
+      <div class="engine-top">
+        <span>Engine B · Client Gigs &amp; Live Demos</span>
+        <span class="pill ${readyLeads > 0 ? "amber" : "blue"}">${readyLeads} READY TO SEND</span>
+      </div>
+      <div class="engine-stats">
+        <strong>${leads.length}</strong> India-eligible dev leads · <strong>${emailLeads}</strong> direct founder emails · AI writes 4-line pitch + live HTML prototype
+      </div>
+      <div class="engine-actions">
+        <button type="button" class="btn xs primary" data-ov-tab="gigs">Open Client Gigs (${leads.length})</button>
+        <button type="button" class="btn xs" data-ov-act="scan-gigs">Scan Gigs</button>
+        <button type="button" class="btn xs emerald" data-ov-act="add-gig">+ Paste Brief</button>
+      </div>
+    </div>
+
+    <div class="engine-card ${flagship && flagship.status === "built" ? "active-glow" : ""}">
+      <div class="engine-top">
+        <span>Engine C · Paid Micro-Products</span>
+        <span class="pill green">${prods.length} BUILT · ${prodSales} SALES</span>
+      </div>
+      <div class="engine-stats">
+        <strong>${esc(flagship ? flagship.name.split("—")[0].trim() : "Product Studio")}</strong> · Verified Revenue: <strong>${fmtInr(prodRev)}</strong> · 100% offline ZIP + Gumroad copy
+      </div>
+      <div class="engine-actions">
+        <button type="button" class="btn xs primary" data-ov-tab="products">Open Products (${prods.length})</button>
+        ${flagship ? `<a class="btn xs" href="/api/products/${esc(flagship.id)}/preview" target="_blank" rel="noopener noreferrer">Preview App ↗</a>` : ""}
+        ${flagship ? `<a class="btn xs emerald" href="/api/products/${esc(flagship.id)}/zip" target="_blank" rel="noopener noreferrer">Download ZIP</a>` : ""}
+      </div>
+    </div>
+
+    <div class="live-ticker">
+      <div class="live-ticker-text"><strong>LIVE NOW:</strong> ${latestLog ? `[${esc(latestTs)}] [${esc(latestLog.source || "sys")}] ${esc(latestLog.message)}` : "Waiting for live events..."}</div>
+      <button type="button" class="btn xs" data-ov-tab="logs">Full Live Log (${logs.length})</button>
+    </div>
+  `;
+
+  el.querySelectorAll("[data-ov-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.ovTab || "earnings"));
+  });
+  el.querySelectorAll("[data-ov-act]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const act = btn.dataset.ovAct;
+      if (act === "solve") document.getElementById("btn-next-batch")?.click();
+      else if (act === "scan-gigs") { switchTab("gigs"); document.getElementById("btn-scan-gigs")?.click(); }
+      else if (act === "add-gig") { switchTab("gigs"); document.getElementById("add-gig-form")?.classList.remove("hidden"); document.getElementById("gig-title")?.focus(); }
     });
   });
 }
@@ -801,8 +907,10 @@ function renderClientGigsTab() {
 
   box.querySelectorAll("[data-build-pitch]").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      busyActions++;
       btn.disabled = true;
       btn.textContent = "Building...";
+      toast("Building 4-line pitch & interactive HTML demo (~15s)...", 4000);
       try {
         await api(`/api/freelance/${encodeURIComponent(btn.dataset.buildPitch || "")}/pitch`, { method: "POST" });
         toast("Pitch & interactive HTML demo ready!");
@@ -811,6 +919,8 @@ function renderClientGigsTab() {
         toast(`Pitch build error: ${err.message}`, 4500);
         btn.disabled = false;
         btn.textContent = "Build Pitch & Demo";
+      } finally {
+        busyActions = Math.max(0, busyActions - 1);
       }
     });
   });
@@ -824,12 +934,19 @@ function renderClientGigsTab() {
 
   box.querySelectorAll("[data-lead-status]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      await api(`/api/freelance/${encodeURIComponent(btn.dataset.leadStatus || "")}/status`, {
-        method: "POST",
-        body: JSON.stringify({ status: btn.dataset.newSt || "pitched" }),
-      });
-      toast("Client gig status updated!");
-      await refresh();
+      busyActions++;
+      try {
+        await api(`/api/freelance/${encodeURIComponent(btn.dataset.leadStatus || "")}/status`, {
+          method: "POST",
+          body: JSON.stringify({ status: btn.dataset.newSt || "pitched" }),
+        });
+        toast("Client gig status updated!");
+        await refresh();
+      } catch (err) {
+        toast(`Update error: ${err.message}`, 4500);
+      } finally {
+        busyActions = Math.max(0, busyActions - 1);
+      }
     });
   });
 
@@ -839,12 +956,19 @@ function renderClientGigsTab() {
       if (!raw) return;
       const amt = Number(raw);
       if (!Number.isFinite(amt) || amt <= 0) return toast("Enter valid INR amount");
-      await api(`/api/freelance/${encodeURIComponent(btn.dataset.leadPaid || "")}/status`, {
-        method: "POST",
-        body: JSON.stringify({ status: "paid", paid_amount_inr: amt }),
-      });
-      toast(`Recorded verified ₹${amt} client gig earning!`);
-      await refresh();
+      busyActions++;
+      try {
+        await api(`/api/freelance/${encodeURIComponent(btn.dataset.leadPaid || "")}/status`, {
+          method: "POST",
+          body: JSON.stringify({ status: "paid", paid_amount_inr: amt }),
+        });
+        toast(`Recorded verified ₹${amt} client gig earning!`);
+        await refresh();
+      } catch (err) {
+        toast(`Payment log error: ${err.message}`, 4500);
+      } finally {
+        busyActions = Math.max(0, busyActions - 1);
+      }
     });
   });
 }
@@ -911,12 +1035,19 @@ function renderProductsTab() {
     btn.addEventListener("click", async () => {
       const storeUrl = prompt("Paste your live Gumroad / Topmate / Razorpay link (or leave blank to mark published):", "https://");
       if (storeUrl === null) return;
-      await api(`/api/products/${encodeURIComponent(btn.dataset.pubProd || "")}/publish`, {
-        method: "POST",
-        body: JSON.stringify({ store_url: storeUrl.trim() === "https://" ? "" : storeUrl.trim() }),
-      });
-      toast("Product marked PUBLISHED — stopped blinking!");
-      await refresh();
+      busyActions++;
+      try {
+        await api(`/api/products/${encodeURIComponent(btn.dataset.pubProd || "")}/publish`, {
+          method: "POST",
+          body: JSON.stringify({ store_url: storeUrl.trim() === "https://" ? "" : storeUrl.trim() }),
+        });
+        toast("Product marked PUBLISHED — stopped blinking!");
+        await refresh();
+      } catch (err) {
+        toast(`Publish error: ${err.message}`, 4500);
+      } finally {
+        busyActions = Math.max(0, busyActions - 1);
+      }
     });
   });
 
@@ -926,12 +1057,19 @@ function renderProductsTab() {
       if (!raw) return;
       const amt = Number(raw);
       if (!Number.isFinite(amt) || amt <= 0) return toast("Enter valid INR amount");
-      await api(`/api/products/${encodeURIComponent(btn.dataset.saleProd || "")}/sale`, {
-        method: "POST",
-        body: JSON.stringify({ amount_inr: amt, note: "Verified Gumroad/Topmate/UPI sale" }),
-      });
-      toast(`Recorded verified ₹${amt} product sale!`);
-      await refresh();
+      busyActions++;
+      try {
+        await api(`/api/products/${encodeURIComponent(btn.dataset.saleProd || "")}/sale`, {
+          method: "POST",
+          body: JSON.stringify({ amount_inr: amt, note: "Verified Gumroad/Topmate/UPI sale" }),
+        });
+        toast(`Recorded verified ₹${amt} product sale!`);
+        await refresh();
+      } catch (err) {
+        toast(`Sale log error: ${err.message}`, 4500);
+      } finally {
+        busyActions = Math.max(0, busyActions - 1);
+      }
     });
   });
 }
@@ -1974,7 +2112,8 @@ function render() {
     btn.addEventListener("click", () => promptMarkPaid(btn.dataset.paidId || ""));
   });
 
-  // Right pane tabs
+  // All-in-one 3-Engine Live Overview Strip + Right pane tabs
+  renderEnginesOverview();
   renderEarningsTab();
   renderClientGigsTab();
   renderProductsTab();
@@ -2039,25 +2178,34 @@ async function refresh() {
     state = await api("/api/state");
     errEl?.classList.add("hidden");
     const activeEl = document.activeElement;
+    const activeTag = String(activeEl?.tagName || "").toUpperCase();
+    const formOpen =
+      !document.getElementById("settings-modal")?.classList.contains("hidden") ||
+      !document.getElementById("add-gig-form")?.classList.contains("hidden") ||
+      !document.getElementById("new-prod-form")?.classList.contains("hidden");
     if (
-      activeEl &&
-      ((activeEl.dataset && activeEl.dataset.xUrlInput) ||
-        ["upi-amt", "upi-note", "feed-name", "feed-url"].includes(activeEl.id) ||
-        !document.getElementById("settings-modal")?.classList.contains("hidden"))
+      hasRenderedOnce &&
+      (busyActions > 0 ||
+        formOpen ||
+        ["INPUT", "TEXTAREA", "SELECT"].includes(activeTag))
     ) {
       return;
     }
     render();
+    hasRenderedOnce = true;
   } catch (err) {
     if (errEl) {
-      errEl.textContent = `Server offline (${err.message}). Run: python run.py`;
+      errEl.textContent = `Server offline (${err.message}). Start the app with: python run.py (or double-click start_autopilot.bat), then open http://127.0.0.1:8000`;
       errEl.classList.remove("hidden");
     }
   }
 }
 
 function openSettingsModal() {
-  if (!state) return;
+  if (!state) {
+    toast("Server is offline — run python run.py and open http://127.0.0.1:8000", 4500);
+    return;
+  }
   const c = state.config || {};
   const s = state.scanner || {};
   const setVal = (id, val) => {
@@ -2094,32 +2242,21 @@ document.getElementById("source-filter")?.addEventListener("change", (e) => {
 });
 
 document.querySelectorAll(".tab-btn").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    activeTab = btn.dataset.tab || "earnings";
-    document.querySelectorAll(".tab-btn").forEach((b) => {
-      const on = b.dataset.tab === activeTab;
-      b.classList.toggle("active", on);
-      b.setAttribute("aria-selected", on ? "true" : "false");
-    });
-    document.getElementById("panel-earnings")?.classList.toggle("hidden", activeTab !== "earnings");
-    document.getElementById("panel-gigs")?.classList.toggle("hidden", activeTab !== "gigs");
-    document.getElementById("panel-products")?.classList.toggle("hidden", activeTab !== "products");
-    document.getElementById("panel-failed")?.classList.toggle("hidden", activeTab !== "failed");
-    document.getElementById("panel-logs")?.classList.toggle("hidden", activeTab !== "logs");
-    document.getElementById("panel-models")?.classList.toggle("hidden", activeTab !== "models");
-    document.getElementById("panel-memory")?.classList.toggle("hidden", activeTab !== "memory");
-    document.getElementById("log-tools-wrap")?.classList.toggle("hidden", activeTab !== "logs");
-  });
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab || "earnings"));
 });
 
 document.getElementById("btn-escrow-toggle")?.addEventListener("click", async () => {
-  const next = !state?.scanner?.escrow_only_mode;
-  await api("/api/autopilot/config", {
-    method: "POST",
-    body: JSON.stringify({ escrow_only_mode: next }),
-  });
-  toast(next ? "Engine A Escrow-Only ON (Opire / BountyHub / Verified Escrow only)" : "Escrow-Only OFF (all GitHub code bounties)");
-  await refresh();
+  try {
+    const next = !state?.scanner?.escrow_only_mode;
+    await api("/api/autopilot/config", {
+      method: "POST",
+      body: JSON.stringify({ escrow_only_mode: next }),
+    });
+    toast(next ? "Engine A Escrow-Only ON (Opire / BountyHub / Verified Escrow only)" : "Escrow-Only OFF (all GitHub code bounties)");
+    await refresh();
+  } catch (err) {
+    toast(`Toggle error: ${err.message} (is python run.py running?)`, 4500);
+  }
 });
 
 document.getElementById("btn-scan-gigs")?.addEventListener("click", async (e) => {
@@ -2260,33 +2397,45 @@ document.getElementById("btn-copy-btc")?.addEventListener("click", () => copyTex
 document.getElementById("btn-copy-trx")?.addEventListener("click", () => copyText(state?.config?.coindcx_usdt_trc20 || "", "TRON TRC-20 address"));
 
 document.getElementById("btn-autopilot-toggle")?.addEventListener("click", async () => {
-  const next = !(state?.scanner?.auto_enabled && state?.scanner?.auto_spawn_enabled);
-  await api("/api/autopilot/config", {
-    method: "POST",
-    body: JSON.stringify({ auto_scan_enabled: next, auto_spawn_enabled: next }),
-  });
-  toast(next ? "Autonomous Engine ON" : "Autonomous Engine PAUSED");
-  await refresh();
+  try {
+    const next = !(state?.scanner?.auto_enabled && state?.scanner?.auto_spawn_enabled);
+    await api("/api/autopilot/config", {
+      method: "POST",
+      body: JSON.stringify({ auto_scan_enabled: next, auto_spawn_enabled: next }),
+    });
+    toast(next ? "Autonomous Engine ON" : "Autonomous Engine PAUSED");
+    await refresh();
+  } catch (err) {
+    toast(`Autopilot toggle error: ${err.message}`, 4500);
+  }
 });
 
 document.getElementById("btn-autopr-toggle")?.addEventListener("click", async () => {
-  const next = !state?.scanner?.auto_submit_pr_enabled;
-  await api("/api/autopilot/config", {
-    method: "POST",
-    body: JSON.stringify({ auto_submit_pr_enabled: next }),
-  });
-  toast(next ? "10-Gate Auto-Submit PR ON" : "Auto-Submit PR OFF (manual confirm)");
-  await refresh();
+  try {
+    const next = !state?.scanner?.auto_submit_pr_enabled;
+    await api("/api/autopilot/config", {
+      method: "POST",
+      body: JSON.stringify({ auto_submit_pr_enabled: next }),
+    });
+    toast(next ? "10-Gate Auto-Submit PR ON" : "Auto-Submit PR OFF (manual confirm)");
+    await refresh();
+  } catch (err) {
+    toast(`Auto-PR toggle error: ${err.message}`, 4500);
+  }
 });
 
 document.getElementById("btn-autoclaim-toggle")?.addEventListener("click", async () => {
-  const next = !state?.scanner?.auto_claim_comment_enabled;
-  await api("/api/autopilot/config", {
-    method: "POST",
-    body: JSON.stringify({ auto_claim_comment_enabled: next }),
-  });
-  toast(next ? "Auto-Claim (/attempt & /try) ON" : "Auto-Claim OFF");
-  await refresh();
+  try {
+    const next = !state?.scanner?.auto_claim_comment_enabled;
+    await api("/api/autopilot/config", {
+      method: "POST",
+      body: JSON.stringify({ auto_claim_comment_enabled: next }),
+    });
+    toast(next ? "Auto-Claim (/attempt & /try) ON" : "Auto-Claim OFF");
+    await refresh();
+  } catch (err) {
+    toast(`Auto-Claim toggle error: ${err.message}`, 4500);
+  }
 });
 
 document.getElementById("btn-scan-now")?.addEventListener("click", async (e) => {
@@ -2306,14 +2455,22 @@ document.getElementById("btn-scan-now")?.addEventListener("click", async (e) => 
 });
 
 document.getElementById("btn-next-batch")?.addEventListener("click", async () => {
-  await api("/api/autopilot/run-batch", { method: "POST" });
-  toast("Solving next 3 fast-win bounties in parallel...");
-  await refresh();
+  try {
+    await api("/api/autopilot/run-batch", { method: "POST" });
+    toast("Solving next 3 fast-win bounties in parallel...");
+    await refresh();
+  } catch (err) {
+    toast(`Solve batch error: ${err.message}`, 4500);
+  }
 });
 
 document.getElementById("btn-dismiss-alerts")?.addEventListener("click", async () => {
-  await api("/api/alerts/dismiss", { method: "POST" });
-  await refresh();
+  try {
+    await api("/api/alerts/dismiss", { method: "POST" });
+    await refresh();
+  } catch (err) {
+    toast(`Alert error: ${err.message}`);
+  }
 });
 
 document.getElementById("btn-sync-tracker")?.addEventListener("click", async (e) => {
@@ -2454,8 +2611,12 @@ document.getElementById("settings-form")?.addEventListener("submit", async (ev) 
 
 document.getElementById("btn-stop-server")?.addEventListener("click", async () => {
   if (!confirm("Stop Earn Autopilot?")) return;
-  await api("/api/server/shutdown", { method: "POST" });
-  toast("Server stopped");
+  try {
+    await api("/api/server/shutdown", { method: "POST" });
+    toast("Server stopped");
+  } catch (err) {
+    toast(`Stop error: ${err.message}`);
+  }
 });
 
 refresh();
