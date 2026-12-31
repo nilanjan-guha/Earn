@@ -522,6 +522,11 @@ function renderEnginesOverview() {
   const latestLog = logs[0] || null;
   const latestTs = latestLog?.created_at ? String(latestLog.created_at).slice(11, 19) : "";
 
+  const gr = state.gumroad || {};
+  const grBadge = gr.connected
+    ? `<span class="pill green">GUMROAD MCP LIVE · ${gr.total_sales_count || 0} SALES</span>`
+    : `<span class="pill amber">${prods.length} BUILT · CONNECT GUMROAD</span>`;
+
   el.innerHTML = `
     <div class="engine-card ${sc.solving_batch || sc.scanning ? "active-glow" : ""}">
       <div class="engine-top">
@@ -544,7 +549,7 @@ function renderEnginesOverview() {
         <span class="pill ${readyLeads > 0 ? "amber" : "blue"}">${readyLeads} READY TO SEND</span>
       </div>
       <div class="engine-stats">
-        <strong>${leads.length}</strong> India-eligible dev leads · <strong>${emailLeads}</strong> direct founder emails · AI writes 4-line pitch + live HTML prototype
+        <strong>${leads.length}</strong> India-eligible dev leads · <strong>${emailLeads}</strong> direct founder emails · 1-click Gmail Compose + live HTML demo
       </div>
       <div class="engine-actions">
         <button type="button" class="btn xs primary" data-ov-tab="gigs">Open Client Gigs (${leads.length})</button>
@@ -555,16 +560,17 @@ function renderEnginesOverview() {
 
     <div class="engine-card ${flagship && flagship.status === "built" ? "active-glow" : ""}">
       <div class="engine-top">
-        <span>Engine C · Paid Micro-Products</span>
-        <span class="pill green">${prods.length} BUILT · ${prodSales} SALES</span>
+        <span>Engine C · Products &amp; Gumroad MCP</span>
+        ${grBadge}
       </div>
       <div class="engine-stats">
-        <strong>${esc(flagship ? flagship.name.split("—")[0].trim() : "Product Studio")}</strong> · Verified Revenue: <strong>${fmtInr(prodRev)}</strong> · 100% offline ZIP + Gumroad copy
+        <strong>${esc(flagship ? flagship.name.split("—")[0].trim() : "Product Studio")}</strong> · Gumroad MCP: <strong>${gr.connected ? `${(gr.mcp_tools || []).length} tools · ${fmtInr(gr.total_revenue_inr || 0)}` : "Click Connect"}</strong> · Local sales: <strong>${prodSales}</strong> (${fmtInr(prodRev)})
       </div>
       <div class="engine-actions">
-        <button type="button" class="btn xs primary" data-ov-tab="products">Open Products (${prods.length})</button>
-        ${flagship ? `<a class="btn xs" href="/api/products/${esc(flagship.id)}/preview" target="_blank" rel="noopener noreferrer">Preview App ↗</a>` : ""}
-        ${flagship ? `<a class="btn xs emerald" href="/api/products/${esc(flagship.id)}/zip" target="_blank" rel="noopener noreferrer">Download ZIP</a>` : ""}
+        <button type="button" class="btn xs primary" data-ov-tab="products">Products &amp; Gumroad</button>
+        ${!gr.connected ? `<button type="button" class="btn xs btn-blink emerald" data-ov-act="connect-gumroad">Connect Gumroad ↗</button>` : `<button type="button" class="btn xs emerald" data-ov-act="sync-gumroad">Sync Gumroad</button>`}
+        ${flagship ? `<a class="btn xs" href="/api/products/${esc(flagship.id)}/preview" target="_blank" rel="noopener noreferrer">Preview ↗</a>` : ""}
+        ${flagship ? `<a class="btn xs" href="/api/products/${esc(flagship.id)}/zip" target="_blank" rel="noopener noreferrer">ZIP</a>` : ""}
       </div>
     </div>
 
@@ -583,8 +589,40 @@ function renderEnginesOverview() {
       if (act === "solve") document.getElementById("btn-next-batch")?.click();
       else if (act === "scan-gigs") { switchTab("gigs"); document.getElementById("btn-scan-gigs")?.click(); }
       else if (act === "add-gig") { switchTab("gigs"); document.getElementById("add-gig-form")?.classList.remove("hidden"); document.getElementById("gig-title")?.focus(); }
+      else if (act === "connect-gumroad") { startGumroadOAuthFlow(); }
+      else if (act === "sync-gumroad") { syncGumroadNow(); }
     });
   });
+}
+
+async function startGumroadOAuthFlow() {
+  busyActions++;
+  toast("Opening Gumroad OAuth approval page...", 3500);
+  try {
+    const res = await api("/api/gumroad/oauth/start", { method: "POST" });
+    if (res.authorize_url) {
+      window.open(res.authorize_url, "_blank", "noopener,noreferrer");
+      toast("Approve in Gumroad tab — it redirects right back and connects MCP automatically!", 6000);
+    }
+  } catch (err) {
+    toast(`Gumroad OAuth error: ${err.message}`, 5500);
+  } finally {
+    busyActions = Math.max(0, busyActions - 1);
+  }
+}
+
+async function syncGumroadNow() {
+  busyActions++;
+  toast("Syncing Gumroad Antigravity MCP products, sales & payouts...", 3500);
+  try {
+    const res = await api("/api/gumroad/sync", { method: "POST" });
+    toast(`Gumroad synced: ${(res.products || []).length} products · ${res.total_sales_count || 0} sales (${fmtInr(res.total_revenue_inr || 0)})`, 4500);
+    await refresh();
+  } catch (err) {
+    toast(`Gumroad sync error: ${err.message}`, 4500);
+  } finally {
+    busyActions = Math.max(0, busyActions - 1);
+  }
 }
 
 function renderEarningsTab() {
@@ -995,7 +1033,92 @@ function renderClientGigsTab() {
   });
 }
 
+function renderGumroadMcpPanel() {
+  const gbox = document.getElementById("gumroad-mcp-box");
+  if (!gbox || !state) return;
+  const gr = state.gumroad || {};
+  const connected = Boolean(gr.connected);
+  const tools = Array.isArray(gr.mcp_tools) ? gr.mcp_tools : [];
+  const grProds = Array.isArray(gr.products) ? gr.products : [];
+  const grSales = Array.isArray(gr.sales) ? gr.sales : [];
+  const grPayouts = Array.isArray(gr.payouts) ? gr.payouts : [];
+  const acct = gr.account || {};
+  const acctLabel = [acct.name, acct.email].filter(Boolean).join(" · ") || "Connected Store";
+
+  if (!connected) {
+    gbox.innerHTML = `
+      <div class="intel-card card-needs-human">
+        <div class="intel-title">
+          <span>Gumroad Antigravity MCP Connector</span>
+          <span class="pill amber">NOT CONNECTED</span>
+        </div>
+        <div class="intel-detail">
+          Endpoint: <code>${esc(gr.mcp_url || "https://gumroad.com/antigravity/v1/mcp")}</code><br/>
+          Click <strong>Connect Gumroad ↗</strong> once to authorize via OAuth 2.0 PKCE — live products, real sales (auto-credited to Verified Real Earned ₹), payouts, and MCP draft creation appear right here!
+        </div>
+        ${gr.last_error ? `<div class="lesson-line">${esc(gr.last_error)}</div>` : ""}
+        <div class="card-actions">
+          <span class="repo-tag">OAuth 2.0 PKCE · Zero password stored</span>
+          <div class="action-group">
+            <button type="button" class="btn xs btn-blink emerald" id="btn-gumroad-connect">Connect Gumroad ↗</button>
+            <a class="btn xs" href="https://gumroad.com/products/new" target="_blank" rel="noopener noreferrer">Open gumroad.com/products/new ↗</a>
+          </div>
+        </div>
+      </div>
+    `;
+    document.getElementById("btn-gumroad-connect")?.addEventListener("click", startGumroadOAuthFlow);
+    return;
+  }
+
+  const toolsBadges = tools.slice(0, 8).map((t) => `<span class="pill blue" title="${esc(t.description)}">${esc(t.name)}</span>`).join(" ");
+  const salesHtml = grSales.length
+    ? grSales.slice(0, 5).map((s) => `<div class="intel-detail">✓ <strong>${esc(s.product_name)}</strong> · ${esc(s.price_formatted)} (${fmtInr(s.amount_inr)}) · ${esc(s.created_at)}</div>`).join("")
+    : `<div class="intel-detail">No Gumroad sales recorded yet — live auto-sync will credit your verified INR ledger the moment a buyer checks out!</div>`;
+  const prodsHtml = grProds.length
+    ? grProds.slice(0, 5).map((p) => {
+        const href = safeUrl(p.url);
+        return `<div class="intel-detail">• <strong>${esc(p.name)}</strong> (${esc(p.price_formatted)} · ${p.sales_count} sales · ${p.published ? "LIVE" : "DRAFT"}) ${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">Open ↗</a>` : ""}</div>`;
+      }).join("")
+    : `<div class="intel-detail">No products in your Gumroad store yet — click <strong>Push Draft via MCP</strong> or <strong>Upload on Gumroad ↗</strong> below!</div>`;
+  const payoutsHtml = grPayouts.length
+    ? `<div class="lesson-line">Latest Payout: <strong>${esc(grPayouts[0].amount)} ${esc(grPayouts[0].currency)}</strong> (${esc(grPayouts[0].status)} · ${esc(grPayouts[0].created_at)})</div>`
+    : "";
+
+  gbox.innerHTML = `
+    <div class="intel-card has-funds">
+      <div class="intel-title">
+        <span>Gumroad Live Store · ${esc(acctLabel)}</span>
+        <div class="badges">
+          <span class="pill ${gr.mcp_ready ? "green" : "blue"}">${gr.mcp_ready ? `MCP LIVE (${tools.length} tools)` : "API CONNECTED"}</span>
+          <span class="pill green">${gr.total_sales_count || 0} Sales · ${fmtInr(gr.total_revenue_inr || 0)}</span>
+        </div>
+      </div>
+      <div class="intel-detail">MCP: <code>${esc(gr.mcp_url)}</code> · Synced: ${esc(gr.last_sync_at || "just now")}</div>
+      ${toolsBadges ? `<div class="badges" style="margin:4px 0">${toolsBadges}</div>` : ""}
+      <div class="lesson-line"><strong>Live Gumroad Products (${grProds.length}):</strong>${prodsHtml}</div>
+      <div class="lesson-line"><strong>Verified Recent Sales (${grSales.length}):</strong>${salesHtml}</div>
+      ${payoutsHtml}
+      ${gr.last_error ? `<div class="lesson-line">${esc(gr.last_error)}</div>` : ""}
+      <div class="card-actions">
+        <a class="btn xs" href="https://gumroad.com/products/new" target="_blank" rel="noopener noreferrer">New Product ↗</a>
+        <div class="action-group">
+          <button type="button" class="btn xs primary" id="btn-gumroad-sync">Sync Now</button>
+          <button type="button" class="btn xs" id="btn-gumroad-disconnect">Disconnect</button>
+        </div>
+      </div>
+    </div>
+  `;
+  document.getElementById("btn-gumroad-sync")?.addEventListener("click", syncGumroadNow);
+  document.getElementById("btn-gumroad-disconnect")?.addEventListener("click", async () => {
+    if (!confirm("Disconnect Gumroad MCP from this local workspace?")) return;
+    await api("/api/gumroad/disconnect", { method: "POST" });
+    toast("Gumroad disconnected");
+    await refresh();
+  });
+}
+
 function renderProductsTab() {
+  renderGumroadMcpPanel();
   const box = document.getElementById("products-box");
   const cntEl = document.getElementById("products-count");
   const sumEl = document.getElementById("products-summary-line");
@@ -1032,6 +1155,7 @@ function renderProductsTab() {
               <a class="btn xs" href="/api/products/${esc(p.id)}/zip" target="_blank" rel="noopener noreferrer">Download ZIP</a>
               <button type="button" class="btn xs" data-copy-prod-text="/api/products/${esc(p.id)}/listing" data-copy-lbl="Gumroad Listing">Copy Listing</button>
               <button type="button" class="btn xs" data-copy-prod-text="/api/products/${esc(p.id)}/launch-posts" data-copy-lbl="Launch Posts">Copy Launch Posts</button>
+              ${state?.gumroad?.connected ? `<button type="button" class="btn xs primary" data-gumroad-draft="${esc(p.id)}">Push Draft via MCP</button>` : ""}
               ${isBuilt ? `<button type="button" class="btn xs btn-blink emerald" data-pub-prod="${esc(p.id)}">Mark Published ✓</button>` : ""}
               <button type="button" class="btn xs emerald" data-sale-prod="${esc(p.id)}" data-sale-def="${Math.round(p.price_inr)}">+ Log Sale ₹</button>
             </div>
@@ -1049,6 +1173,31 @@ function renderProductsTab() {
         await copyText(await res.text(), btn.dataset.copyLbl || "Copy");
       } catch (err) {
         toast(`Error: ${err.message}`);
+      }
+    });
+  });
+
+  box.querySelectorAll("[data-gumroad-draft]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      busyActions++;
+      btn.disabled = true;
+      btn.textContent = "Drafting...";
+      try {
+        const res = await api(`/api/gumroad/draft/${encodeURIComponent(btn.dataset.gumroadDraft || "")}`, { method: "POST" });
+        if (res.created) {
+          toast(`Draft created on Gumroad via MCP (${res.tool})! Now attach your ZIP & hit Publish.`, 5500);
+          window.open(res.dashboard_url || "https://gumroad.com/products", "_blank", "noopener,noreferrer");
+        } else {
+          toast(res.message || "Opened Gumroad New Product page", 5000);
+          window.open(res.fallback_url || "https://gumroad.com/products/new", "_blank", "noopener,noreferrer");
+        }
+        await refresh();
+      } catch (err) {
+        toast(`Gumroad draft error: ${err.message}`, 5000);
+      } finally {
+        busyActions = Math.max(0, busyActions - 1);
+        btn.disabled = false;
+        btn.textContent = "Push Draft via MCP";
       }
     });
   });
@@ -2241,6 +2390,8 @@ function openSettingsModal() {
   setVal("set-usd-rail", c.usd_payout_rail || "stripe_connect");
   setVal("set-payee", c.user_payee_name || "");
   setVal("set-gmail", c.user_gmail_address || "");
+  setVal("set-gumroad-mcp", c.gumroad_mcp_url || "https://gumroad.com/antigravity/v1/mcp");
+  setVal("set-gumroad-token", "");
   setVal("set-skills", c.user_skills_csv || "");
   setVal("set-evm", c.coindcx_usdc_erc20 || c.coindcx_eth_erc20 || "");
   setVal("set-base", c.coindcx_usdc_base || "");
@@ -2608,6 +2759,8 @@ document.getElementById("settings-form")?.addEventListener("submit", async (ev) 
         USD_PAYOUT_RAIL: v("set-usd-rail") || "stripe_connect",
         USER_PAYEE_NAME: v("set-payee"),
         USER_GMAIL_ADDRESS: v("set-gmail"),
+        GUMROAD_MCP_URL: v("set-gumroad-mcp") || "https://gumroad.com/antigravity/v1/mcp",
+        GUMROAD_ACCESS_TOKEN: v("set-gumroad-token"),
         USER_SKILLS: v("set-skills"),
         COINDCX_ETH_ERC20: evm,
         COINDCX_USDC_ERC20: evm,

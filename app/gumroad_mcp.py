@@ -1,0 +1,771 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import secrets
+import time
+from datetime import datetime, timezone
+from typing import Any
+from urllib.parse import urlencode, urlparse
+
+import httpx
+
+from app.config import (
+    get_runtime_config,
+    is_safe_public_http_url,
+    redact_secrets,
+    update_env_values,
+)
+from app.db import (
+    add_ledger_entry,
+    get_digital_product,
+    has_recorded_action,
+    list_digital_products,
+    log_event,
+    record_daily_action,
+    update_digital_product,
+)
+from app.prices import get_cached_inr_rates
+
+DEFAULT_GUMROAD_MCP_URL = "https://gumroad.com/antigravity/v1/mcp"
+GUMROAD_OAUTH_CALLBACK_URI = "http://127.0.0.1:8000/api/gumroad/oauth/callback"
+GUMROAD_SCOPES = "view_public view_profile view_sales edit_products edit_emails view_payouts view_library"
+ALLOWED_GUMROAD_HOSTS = {"gumroad.com", "api.gumroad.com", "app.gumroad.com"}
+
+# In-memory single-use PKCE OAuth state map: {state: {verifier, created_at, token_endpoint, client_id, client_secret}}
+_pending_oauth: dict[str, dict[str, Any]] = {}
+
+# Live cached snapshot exposed safely via /api/state (NEVER contains raw access/refresh tokens!)
+_gumroad_cache: dict[str, Any] = {
+    "connected": False,
+    "mcp_url": DEFAULT_GUMROAD_MCP_URL,
+    "mcp_ready": False,
+    "mcp_server_name": "",
+    "mcp_tools": [],
+    "account": {},
+    "products": [],
+    "sales": [],
+    "payouts": [],
+    "total_sales_count": 0,
+    "total_revenue_usd": 0.0,
+    "total_revenue_inr": 0.0,
+    "last_sync_at": "",
+    "last_error": "",
+}
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def validate_gumroad_mcp_url(url: str) -> tuple[bool, str]:
+    raw = (url or DEFAULT_GUMROAD_MCP_URL).strip()
+    ok, err = is_safe_public_http_url(raw, allow_loopback=False)
+    if not ok:
+        return False, err
+    host = (urlparse(raw).hostname or "").lower().rstrip(".")
+    if host not in ALLOWED_GUMROAD_HOSTS:
+        return False, f"Blocked non-Gumroad MCP host '{host}' (tokens only sent to official gumroad.com)."
+    return True, ""
+
+
+def _b64url_no_pad(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _prune_pending_oauth() -> None:
+    now = time.time()
+    expired = [k for k, v in _pending_oauth.items() if now - float(v.get("created_at") or 0) > 600.0]
+    for k in expired:
+        _pending_oauth.pop(k, None)
+
+
+def get_cached_gumroad_state() -> dict[str, Any]:
+    cfg = get_runtime_config()
+    snap = dict(_gumroad_cache)
+    snap["mcp_url"] = cfg.get("gumroad_mcp_url") or DEFAULT_GUMROAD_MCP_URL
+    snap["connected"] = bool(cfg.get("gumroad_access_token"))
+    return snap
+
+
+def _parse_mcp_response_payload(resp: httpx.Response) -> dict[str, Any]:
+    """Parse Streamable-HTTP MCP response (supports both application/json and text/event-stream SSE)."""
+    ct = (resp.headers.get("content-type") or "").lower()
+    if "text/event-stream" in ct:
+        last_obj: dict[str, Any] = {}
+        for line in resp.text.splitlines():
+            s = line.strip()
+            if s.startswith("data:"):
+                chunk = s[5:].strip()
+                if not chunk or chunk == "[DONE]":
+                    continue
+                try:
+                    parsed = json.loads(chunk)
+                    if isinstance(parsed, dict):
+                        last_obj = parsed
+                except Exception:
+                    continue
+        return last_obj
+    try:
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+async def _discover_oauth_metadata(client: httpx.AsyncClient, mcp_url: str) -> dict[str, Any]:
+    """Discover Gumroad's RFC 8414 OAuth 2.0 endpoints from protected-resource / authorization-server metadata."""
+    default_meta = {
+        "issuer": "https://gumroad.com",
+        "authorization_endpoint": "https://gumroad.com/muse/v1/oauth2/authorize",
+        "token_endpoint": "https://gumroad.com/muse/v1/oauth2/token",
+        "registration_endpoint": "https://gumroad.com/muse/v1/oauth2/register",
+        "scopes_supported": GUMROAD_SCOPES.split(),
+    }
+    try:
+        pr = await client.get("https://gumroad.com/.well-known/oauth-protected-resource/antigravity/v1/mcp")
+        auth_base = "https://gumroad.com"
+        if pr.status_code == 200:
+            pdata = pr.json()
+            srvs = pdata.get("authorization_servers") or []
+            if srvs and isinstance(srvs[0], str) and srvs[0].startswith("https://gumroad.com"):
+                auth_base = srvs[0].rstrip("/")
+        ar = await client.get(f"{auth_base}/.well-known/oauth-authorization-server")
+        if ar.status_code == 200 and isinstance(ar.json(), dict):
+            meta = ar.json()
+            if meta.get("authorization_endpoint") and meta.get("token_endpoint"):
+                return meta
+    except Exception:
+        pass
+    return default_meta
+
+
+async def start_gumroad_oauth() -> dict[str, Any]:
+    """
+    Start official OAuth 2.0 + PKCE (S256) flow against Gumroad's Antigravity MCP server.
+    Uses RFC 7591 dynamic client registration if no GUMROAD_CLIENT_ID is stored yet.
+    """
+    cfg = get_runtime_config()
+    mcp_url = cfg.get("gumroad_mcp_url") or DEFAULT_GUMROAD_MCP_URL
+    ok, err = validate_gumroad_mcp_url(mcp_url)
+    if not ok:
+        raise ValueError(err)
+
+    _prune_pending_oauth()
+    client_id = (cfg.get("gumroad_client_id") or "").strip()
+    client_secret = (cfg.get("gumroad_client_secret") or "").strip()
+
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, headers={"User-Agent": "dev-workspace/1.0"}) as client:
+        meta = await _discover_oauth_metadata(client, mcp_url)
+        auth_endpoint = str(meta["authorization_endpoint"])
+        token_endpoint = str(meta["token_endpoint"])
+        reg_endpoint = str(meta.get("registration_endpoint") or "")
+
+        if not client_id:
+            if not reg_endpoint:
+                raise RuntimeError("Gumroad OAuth client_id missing and registration endpoint unavailable.")
+            reg_payload = {
+                "client_name": "Earn Local Revenue Workspace",
+                "redirect_uris": [GUMROAD_OAUTH_CALLBACK_URI],
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+                "scope": GUMROAD_SCOPES,
+            }
+            rr = await client.post(reg_endpoint, json=reg_payload, headers={"Accept": "application/json"})
+            if rr.status_code not in {200, 201}:
+                raise RuntimeError(f"Gumroad OAuth client registration failed (HTTP {rr.status_code}): {redact_secrets(rr.text[:220])}")
+            rdata = rr.json()
+            client_id = str(rdata.get("client_id") or "").strip()
+            client_secret = str(rdata.get("client_secret") or "").strip()
+            if not client_id:
+                raise RuntimeError("Gumroad registration response did not return client_id.")
+            env_updates = {"GUMROAD_CLIENT_ID": client_id}
+            if client_secret:
+                env_updates["GUMROAD_CLIENT_SECRET"] = client_secret
+            update_env_values(env_updates)
+
+    verifier = secrets.token_urlsafe(64)
+    challenge = _b64url_no_pad(hashlib.sha256(verifier.encode("ascii")).digest())
+    state = secrets.token_urlsafe(32)
+    _pending_oauth[state] = {
+        "verifier": verifier,
+        "created_at": time.time(),
+        "token_endpoint": token_endpoint,
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "mcp_url": mcp_url,
+    }
+
+    query = urlencode(
+        {
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": GUMROAD_OAUTH_CALLBACK_URI,
+            "scope": GUMROAD_SCOPES,
+            "state": state,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "resource": mcp_url,
+        }
+    )
+    return {
+        "authorize_url": f"{auth_endpoint}?{query}",
+        "mcp_url": mcp_url,
+        "callback_uri": GUMROAD_OAUTH_CALLBACK_URI,
+    }
+
+
+async def complete_gumroad_oauth(code: str, state: str) -> dict[str, Any]:
+    """Validate CSRF state, exchange PKCE auth code for tokens, persist securely to .env, and run initial sync."""
+    _prune_pending_oauth()
+    pending = _pending_oauth.pop((state or "").strip(), None)
+    if not pending:
+        raise ValueError("Invalid or expired OAuth state. Please click 'Connect Gumroad' again.")
+    clean_code = (code or "").strip()
+    if not clean_code:
+        raise ValueError("Missing authorization code from Gumroad.")
+
+    form_data: dict[str, str] = {
+        "grant_type": "authorization_code",
+        "code": clean_code,
+        "redirect_uri": GUMROAD_OAUTH_CALLBACK_URI,
+        "client_id": str(pending["client_id"]),
+        "code_verifier": str(pending["verifier"]),
+        "resource": str(pending["mcp_url"]),
+    }
+    if pending.get("client_secret"):
+        form_data["client_secret"] = str(pending["client_secret"])
+
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, headers={"User-Agent": "dev-workspace/1.0"}) as client:
+        tr = await client.post(
+            str(pending["token_endpoint"]),
+            data=form_data,
+            headers={"Accept": "application/json"},
+        )
+        if tr.status_code >= 400:
+            raise RuntimeError(f"Gumroad token exchange failed (HTTP {tr.status_code}): {redact_secrets(tr.text[:220])}")
+        tdata = tr.json()
+
+    access_tok = str(tdata.get("access_token") or "").strip()
+    refresh_tok = str(tdata.get("refresh_token") or "").strip()
+    if not access_tok:
+        raise RuntimeError("Gumroad did not return an access_token.")
+
+    updates: dict[str, str] = {"GUMROAD_ACCESS_TOKEN": access_tok}
+    if refresh_tok:
+        updates["GUMROAD_REFRESH_TOKEN"] = refresh_tok
+    update_env_values(updates)
+    log_event("Connected Gumroad Antigravity MCP via OAuth 2.0 PKCE!", level="success", source="gumroad")
+    sync_res = await sync_gumroad_store()
+    return {"connected": True, "sync": sync_res}
+
+
+async def _refresh_gumroad_token() -> bool:
+    cfg = get_runtime_config()
+    rtok = (cfg.get("gumroad_refresh_token") or "").strip()
+    cid = (cfg.get("gumroad_client_id") or "").strip()
+    if not rtok or not cid:
+        return False
+    form_data: dict[str, str] = {
+        "grant_type": "refresh_token",
+        "refresh_token": rtok,
+        "client_id": cid,
+    }
+    if cfg.get("gumroad_client_secret"):
+        form_data["client_secret"] = str(cfg["gumroad_client_secret"])
+    try:
+        async with httpx.AsyncClient(timeout=12.0, headers={"User-Agent": "dev-workspace/1.0"}) as client:
+            r = await client.post("https://gumroad.com/muse/v1/oauth2/token", data=form_data, headers={"Accept": "application/json"})
+            if r.status_code >= 400:
+                return False
+            d = r.json()
+            new_at = str(d.get("access_token") or "").strip()
+            if not new_at:
+                return False
+            upd = {"GUMROAD_ACCESS_TOKEN": new_at}
+            if d.get("refresh_token"):
+                upd["GUMROAD_REFRESH_TOKEN"] = str(d["refresh_token"]).strip()
+            update_env_values(upd)
+            return True
+    except Exception:
+        return False
+
+
+def disconnect_gumroad() -> dict[str, Any]:
+    update_env_values({"GUMROAD_ACCESS_TOKEN": "", "GUMROAD_REFRESH_TOKEN": ""})
+    _gumroad_cache.update(
+        {
+            "connected": False,
+            "mcp_ready": False,
+            "mcp_server_name": "",
+            "mcp_tools": [],
+            "account": {},
+            "products": [],
+            "sales": [],
+            "payouts": [],
+            "total_sales_count": 0,
+            "total_revenue_usd": 0.0,
+            "total_revenue_inr": 0.0,
+            "last_sync_at": _utc_now(),
+            "last_error": "",
+        }
+    )
+    log_event("Disconnected Gumroad MCP account (local tokens cleared).", level="info", source="gumroad")
+    return get_cached_gumroad_state()
+
+
+class GumroadMCPClient:
+    """Minimal, dependency-free Streamable-HTTP MCP JSON-RPC 2.0 client for https://gumroad.com/antigravity/v1/mcp."""
+
+    def __init__(self, mcp_url: str, access_token: str) -> None:
+        self.mcp_url = mcp_url
+        self.access_token = access_token
+        self.session_id = ""
+        self._req_id = 0
+
+    def _headers(self) -> dict[str, str]:
+        h = {
+            "Authorization": f"Bearer {self.access_token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "User-Agent": "dev-workspace/1.0",
+        }
+        if self.session_id:
+            h["Mcp-Session-Id"] = self.session_id
+        return h
+
+    async def rpc(self, client: httpx.AsyncClient, method: str, params: dict[str, Any] | None = None, is_notification: bool = False) -> dict[str, Any]:
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if not is_notification:
+            self._req_id += 1
+            payload["id"] = self._req_id
+        if params is not None:
+            payload["params"] = params
+        resp = await client.post(self.mcp_url, json=payload, headers=self._headers())
+        sid = resp.headers.get("mcp-session-id") or resp.headers.get("Mcp-Session-Id")
+        if sid:
+            self.session_id = sid.strip()
+        if resp.status_code == 401:
+            raise PermissionError("Gumroad token unauthorized (401)")
+        if resp.status_code >= 400:
+            raise RuntimeError(f"MCP HTTP {resp.status_code}: {redact_secrets(resp.text[:220])}")
+        if is_notification or resp.status_code == 202:
+            return {}
+        data = _parse_mcp_response_payload(resp)
+        if data.get("error"):
+            err_obj = data["error"]
+            raise RuntimeError(f"MCP error: {redact_secrets(str(err_obj)[:220])}")
+        return data.get("result") if isinstance(data.get("result"), dict) else data
+
+    async def initialize_and_list_tools(self, client: httpx.AsyncClient) -> tuple[str, list[dict[str, Any]]]:
+        init_res = await self.rpc(
+            client,
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "earn-revenue-workspace", "version": "1.0.0"},
+            },
+        )
+        server_info = init_res.get("serverInfo") if isinstance(init_res, dict) else {}
+        srv_name = str((server_info or {}).get("name") or "Gumroad MCP").strip()
+        try:
+            await self.rpc(client, "notifications/initialized", {}, is_notification=True)
+        except Exception:
+            pass
+        tools_res = await self.rpc(client, "tools/list", {})
+        raw_tools = tools_res.get("tools") if isinstance(tools_res, dict) else []
+        tools = [
+            {
+                "name": str(t.get("name") or ""),
+                "description": str(t.get("description") or "")[:180],
+                "inputSchema": t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {},
+            }
+            for t in (raw_tools or [])
+            if isinstance(t, dict) and t.get("name")
+        ]
+        return srv_name, tools
+
+    async def call_tool(self, client: httpx.AsyncClient, name: str, arguments: dict[str, Any] | None = None) -> Any:
+        res = await self.rpc(client, "tools/call", {"name": name, "arguments": arguments or {}})
+        if not isinstance(res, dict):
+            return res
+        if "structuredContent" in res and res["structuredContent"] is not None:
+            return res["structuredContent"]
+        content = res.get("content") or []
+        texts = [str(c.get("text") or "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
+        joined = "\n".join(texts).strip()
+        if joined:
+            try:
+                return json.loads(joined)
+            except Exception:
+                return joined
+        return res
+
+
+def _extract_list_from_payload(payload: Any, keys: tuple[str, ...]) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [x for x in payload if isinstance(x, dict)]
+    if isinstance(payload, dict):
+        for k in keys:
+            val = payload.get(k)
+            if isinstance(val, list):
+                return [x for x in val if isinstance(x, dict)]
+        # Nested under data/result
+        for wrap in ("data", "result"):
+            inner = payload.get(wrap)
+            if isinstance(inner, dict):
+                for k in keys:
+                    val = inner.get(k)
+                    if isinstance(val, list):
+                        return [x for x in val if isinstance(x, dict)]
+    return []
+
+
+def _find_tool_name(tools: list[dict[str, Any]], candidates: tuple[str, ...]) -> str:
+    names = [t["name"] for t in tools]
+    low_map = {n.lower(): n for n in names}
+    for cand in candidates:
+        if cand in low_map:
+            return low_map[cand]
+    for cand in candidates:
+        for low, orig in low_map.items():
+            if cand in low:
+                return orig
+    return ""
+
+
+async def sync_gumroad_store() -> dict[str, Any]:
+    """
+    Connect to https://gumroad.com/antigravity/v1/mcp (with automatic token refresh & REST v2 enrichment),
+    sync live products, verified real sales, and payouts, and auto-record new verified sales into ledger_entries!
+    """
+    cfg = get_runtime_config()
+    mcp_url = cfg.get("gumroad_mcp_url") or DEFAULT_GUMROAD_MCP_URL
+    ok, err = validate_gumroad_mcp_url(mcp_url)
+    if not ok:
+        _gumroad_cache["last_error"] = err
+        return get_cached_gumroad_state()
+
+    token = (cfg.get("gumroad_access_token") or "").strip()
+    if not token:
+        _gumroad_cache["connected"] = False
+        _gumroad_cache["mcp_ready"] = False
+        _gumroad_cache["last_error"] = ""
+        return get_cached_gumroad_state()
+
+    async def _run_once(tok: str) -> dict[str, Any]:
+        mcp = GumroadMCPClient(mcp_url, tok)
+        mcp_ready = False
+        srv_name = ""
+        tools: list[dict[str, Any]] = []
+        account: dict[str, Any] = {}
+        products_list: list[dict[str, Any]] = []
+        sales_list: list[dict[str, Any]] = []
+        payouts_list: list[dict[str, Any]] = []
+        err_notes: list[str] = []
+
+        async with httpx.AsyncClient(timeout=18.0, follow_redirects=True) as client:
+            # 1. Official Streamable-HTTP MCP Handshake & Tool Discovery
+            try:
+                srv_name, tools = await mcp.initialize_and_list_tools(client)
+                mcp_ready = True
+            except PermissionError:
+                raise
+            except Exception as exc:
+                err_notes.append(f"MCP handshake: {redact_secrets(str(exc)[:140])}")
+
+            # 2. Query live profile / products / sales / payouts via discovered MCP tools first
+            if mcp_ready and tools:
+                t_profile = _find_tool_name(tools, ("get_user", "get_profile", "user_profile", "whoami", "profile"))
+                t_prods = _find_tool_name(tools, ("list_products", "get_products", "products"))
+                t_sales = _find_tool_name(tools, ("list_sales", "get_sales", "recent_sales", "sales"))
+                t_payouts = _find_tool_name(tools, ("list_payouts", "get_payouts", "payouts"))
+
+                if t_profile:
+                    try:
+                        res = await mcp.call_tool(client, t_profile, {})
+                        if isinstance(res, dict):
+                            account = res.get("user") if isinstance(res.get("user"), dict) else res
+                    except Exception:
+                        pass
+                if t_prods:
+                    try:
+                        res = await mcp.call_tool(client, t_prods, {})
+                        products_list = _extract_list_from_payload(res, ("products", "items"))
+                    except Exception:
+                        pass
+                if t_sales:
+                    try:
+                        res = await mcp.call_tool(client, t_sales, {})
+                        sales_list = _extract_list_from_payload(res, ("sales", "items", "orders"))
+                    except Exception:
+                        pass
+                if t_payouts:
+                    try:
+                        res = await mcp.call_tool(client, t_payouts, {})
+                        payouts_list = _extract_list_from_payload(res, ("payouts", "items"))
+                    except Exception:
+                        pass
+
+            # 3. Official Gumroad API v2 enrichment (when MCP tool names differ or return partial payloads)
+            rest_headers = {"Authorization": f"Bearer {tok}", "User-Agent": "dev-workspace/1.0"}
+            if not account:
+                try:
+                    r = await client.get("https://api.gumroad.com/v2/user", headers=rest_headers)
+                    if r.status_code == 401 and not mcp_ready:
+                        raise PermissionError("Gumroad token unauthorized (401)")
+                    if r.status_code == 200 and isinstance(r.json().get("user"), dict):
+                        account = r.json()["user"]
+                except PermissionError:
+                    raise
+                except Exception:
+                    pass
+            if not products_list:
+                try:
+                    r = await client.get("https://api.gumroad.com/v2/products", headers=rest_headers)
+                    if r.status_code == 200:
+                        products_list = _extract_list_from_payload(r.json(), ("products",))
+                except Exception:
+                    pass
+            if not sales_list:
+                try:
+                    r = await client.get("https://api.gumroad.com/v2/sales", headers=rest_headers)
+                    if r.status_code == 200:
+                        sales_list = _extract_list_from_payload(r.json(), ("sales",))
+                except Exception:
+                    pass
+            if not payouts_list:
+                try:
+                    r = await client.get("https://api.gumroad.com/v2/payouts", headers=rest_headers)
+                    if r.status_code == 200:
+                        payouts_list = _extract_list_from_payload(r.json(), ("payouts",))
+                except Exception:
+                    pass
+
+        return {
+            "mcp_ready": mcp_ready,
+            "srv_name": srv_name,
+            "tools": tools,
+            "account": account,
+            "products": products_list,
+            "sales": sales_list,
+            "payouts": payouts_list,
+            "err_notes": err_notes,
+        }
+
+    try:
+        res = await _run_once(token)
+    except PermissionError:
+        if await _refresh_gumroad_token():
+            new_tok = get_runtime_config().get("gumroad_access_token") or ""
+            try:
+                res = await _run_once(new_tok)
+            except Exception as exc:
+                _gumroad_cache["last_error"] = redact_secrets(str(exc)[:220])
+                _gumroad_cache["last_sync_at"] = _utc_now()
+                return get_cached_gumroad_state()
+        else:
+            _gumroad_cache["mcp_ready"] = False
+            _gumroad_cache["last_error"] = "Gumroad session expired — click 'Connect Gumroad ↗' once to reconnect."
+            _gumroad_cache["last_sync_at"] = _utc_now()
+            return get_cached_gumroad_state()
+
+    # Convert live USD sales -> INR and record NEW verified Gumroad sales into ledger_entries (zero double-counting!)
+    rates = get_cached_inr_rates().get("rates_inr") or {}
+    usd_inr = float(rates.get("USDC") or rates.get("USDT") or 87.0)
+
+    clean_products: list[dict[str, Any]] = []
+    for p in res["products"][:30]:
+        price_cents = float(p.get("price") or 0)
+        usd_price = round(price_cents / 100.0, 2) if price_cents >= 100 else float(price_cents)
+        clean_products.append(
+            {
+                "id": str(p.get("id") or ""),
+                "name": str(p.get("name") or "Product")[:100],
+                "published": bool(p.get("published", True)),
+                "price_formatted": str(p.get("formatted_price") or f"${usd_price:.2f}"),
+                "sales_count": int(p.get("sales_count") or 0),
+                "sales_usd": round(float(p.get("sales_usd_cents") or 0) / 100.0, 2),
+                "url": str(p.get("short_url") or p.get("url") or ""),
+            }
+        )
+
+    clean_sales: list[dict[str, Any]] = []
+    total_rev_usd = 0.0
+    total_rev_inr = 0.0
+    new_sales_logged = 0
+
+    for s in res["sales"][:50]:
+        sale_id = str(s.get("id") or s.get("order_id") or "").strip()
+        if s.get("refunded") or s.get("chargebacked"):
+            continue
+        price_cents = float(s.get("price") or 0)
+        cur = str(s.get("currency_symbol") or s.get("currency") or "USD").upper()
+        is_inr = "INR" in cur or "₹" in cur
+        amt_raw = round(price_cents / 100.0, 2)
+        amt_usd = round(amt_raw / usd_inr, 2) if is_inr and usd_inr > 0 else amt_raw
+        amt_inr = amt_raw if is_inr else round(amt_usd * usd_inr, 2)
+        total_rev_usd += amt_usd
+        total_rev_inr += amt_inr
+        prod_name = str(s.get("product_name") or "Gumroad Product")[:80]
+
+        clean_sales.append(
+            {
+                "id": sale_id,
+                "product_name": prod_name,
+                "price_formatted": str(s.get("formatted_total_price") or s.get("formatted_display_price") or f"${amt_usd:.2f}"),
+                "amount_usd": amt_usd,
+                "amount_inr": amt_inr,
+                "created_at": str(s.get("created_at") or s.get("timestamp") or "")[:20],
+            }
+        )
+
+        # Auto-record verified Gumroad sale into ledger_entries ONCE (strictly deduplicated by sale_id!)
+        if sale_id and amt_inr > 0 and not has_recorded_action("gumroad_sale", sale_id):
+            add_ledger_entry(
+                entry_type="client_earning",
+                amount_inr=amt_inr,
+                note=f"VERIFIED GUMROAD SALE: {prod_name} (${amt_usd:.2f} ≈ ₹{amt_inr:,.0f})",
+                verification_source="gumroad_verified",
+                currency="INR" if is_inr else "USD",
+                inr_rate=1.0 if is_inr else usd_inr,
+            )
+            record_daily_action("gumroad_sale", sale_id, f"{prod_name} INR {amt_inr:.0f}")
+            new_sales_logged += 1
+
+    clean_payouts: list[dict[str, Any]] = []
+    for po in res["payouts"][:10]:
+        clean_payouts.append(
+            {
+                "id": str(po.get("id") or ""),
+                "amount": str(po.get("amount") or ""),
+                "currency": str(po.get("currency") or "USD"),
+                "status": str(po.get("status") or ""),
+                "created_at": str(po.get("created_at") or "")[:20],
+            }
+        )
+
+    # Auto-link any live Gumroad product matching our local digital_products (e.g. IndiaBill Pro)
+    local_prods = list_digital_products(limit=20)
+    for lp in local_prods:
+        lp_low = lp["name"].lower()
+        for gp in clean_products:
+            gp_low = gp["name"].lower()
+            if ("indiabill" in lp_low and "indiabill" in gp_low) or (lp_low[:16] in gp_low):
+                updates: dict[str, Any] = {}
+                if gp["url"] and not lp.get("store_url"):
+                    updates["store_url"] = gp["url"]
+                if gp["published"] and lp.get("status") == "built":
+                    updates["status"] = "published"
+                if gp["sales_count"] > int(lp.get("sales_count") or 0):
+                    updates["sales_count"] = gp["sales_count"]
+                    updates["revenue_inr"] = round(gp["sales_usd"] * usd_inr, 2)
+                if updates:
+                    update_digital_product(lp["id"], updates)
+
+    acct_raw = res["account"] or {}
+    safe_acct = {
+        "name": str(acct_raw.get("name") or acct_raw.get("display_name") or "").strip(),
+        "email": str(acct_raw.get("email") or "").strip(),
+        "url": str(acct_raw.get("url") or acct_raw.get("profile_url") or "").strip(),
+    }
+
+    _gumroad_cache.update(
+        {
+            "connected": True,
+            "mcp_url": mcp_url,
+            "mcp_ready": res["mcp_ready"],
+            "mcp_server_name": res["srv_name"],
+            "mcp_tools": [{"name": t["name"], "description": t["description"]} for t in res["tools"][:25]],
+            "account": safe_acct,
+            "products": clean_products,
+            "sales": clean_sales[:20],
+            "payouts": clean_payouts,
+            "total_sales_count": len(clean_sales),
+            "total_revenue_usd": round(total_rev_usd, 2),
+            "total_revenue_inr": round(total_rev_inr, 2),
+            "last_sync_at": _utc_now(),
+            "last_error": "; ".join(res["err_notes"]) if (res["err_notes"] and not res["mcp_ready"]) else "",
+        }
+    )
+    if new_sales_logged:
+        log_event(
+            f"Gumroad MCP verified {new_sales_logged} NEW sale(s) — total ₹{total_rev_inr:,.0f} recorded!",
+            level="success",
+            source="gumroad",
+        )
+    else:
+        log_event(
+            f"Gumroad MCP synced ({len(res['tools'])} tools, {len(clean_products)} products, {len(clean_sales)} sales).",
+            level="info",
+            source="gumroad",
+        )
+    return get_cached_gumroad_state()
+
+
+async def push_product_draft_via_mcp(product_id: str) -> dict[str, Any]:
+    """
+    Use the connected Gumroad Antigravity MCP server to create a real draft product directly in the user's store
+    (falls back gracefully with pre-copied listing + https://gumroad.com/products/new if no create tool is exposed).
+    """
+    prod = get_digital_product(product_id)
+    if not prod:
+        raise ValueError("Product not found")
+    cfg = get_runtime_config()
+    token = (cfg.get("gumroad_access_token") or "").strip()
+    mcp_url = cfg.get("gumroad_mcp_url") or DEFAULT_GUMROAD_MCP_URL
+    if not token:
+        raise RuntimeError("Connect Gumroad first (click 'Connect Gumroad ↗').")
+    ok, err = validate_gumroad_mcp_url(mcp_url)
+    if not ok:
+        raise ValueError(err)
+
+    listing_txt = ""
+    try:
+        from pathlib import Path
+        lp = Path(str(prod.get("listing_md_path") or ""))
+        if lp.is_file():
+            listing_txt = lp.read_text(encoding="utf-8", errors="ignore")[:3000]
+    except Exception:
+        pass
+
+    mcp = GumroadMCPClient(mcp_url, token)
+    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+        _srv, tools = await mcp.initialize_and_list_tools(client)
+        create_tool = _find_tool_name(tools, ("create_product", "draft_product", "new_product", "add_product"))
+        if not create_tool:
+            return {
+                "created": False,
+                "fallback_url": "https://gumroad.com/products/new",
+                "available_tools": [t["name"] for t in tools],
+                "message": "Gumroad MCP connected, but no product-creation tool was advertised — open https://gumroad.com/products/new and upload your ZIP!",
+            }
+
+        schema = next((t.get("inputSchema") or {} for t in tools if t["name"] == create_tool), {})
+        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        args: dict[str, Any] = {}
+        price_usd = float(prod.get("price_usd") or 9.0)
+        for key in props.keys():
+            kl = key.lower()
+            if kl in {"name", "title"}:
+                args[key] = prod["name"][:120]
+            elif kl in {"description", "summary", "body"}:
+                args[key] = listing_txt or prod.get("tagline") or prod["name"]
+            elif kl in {"price", "price_cents"}:
+                args[key] = int(round(price_usd * 100)) if "cent" in kl else price_usd
+            elif kl in {"price_usd", "amount"}:
+                args[key] = price_usd
+            elif kl in {"currency", "price_currency_type"}:
+                args[key] = "usd"
+            elif kl in {"published"}:
+                args[key] = False
+        if not args:
+            args = {"name": prod["name"][:120], "description": listing_txt or prod.get("tagline", ""), "price": int(round(price_usd * 100))}
+
+        result = await mcp.call_tool(client, create_tool, args)
+        log_event(f"Created Gumroad draft via MCP tool '{create_tool}' for '{prod['name'][:45]}'!", level="success", source="gumroad")
+        await sync_gumroad_store()
+        return {"created": True, "tool": create_tool, "result": result, "dashboard_url": "https://gumroad.com/products"}

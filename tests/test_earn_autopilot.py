@@ -917,6 +917,128 @@ def test_zero_footprint_and_security_hardening(tmp_path: Path, monkeypatch: pyte
     assert "body=" in gurl and "github.com" in gurl
 
 
+def test_gumroad_mcp_oauth_security_and_indiabill_sale_readiness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import zipfile
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_gumroad_sale.db")
+    db.init_db()
+    from app import config, gumroad_mcp, products
+    from app.main import app
+
+    # 1. Gumroad MCP URL validation blocks SSRF / non-Gumroad token exfiltration hosts
+    assert gumroad_mcp.validate_gumroad_mcp_url("https://gumroad.com/antigravity/v1/mcp")[0] is True
+    assert gumroad_mcp.validate_gumroad_mcp_url("https://evil.example.com/antigravity/v1/mcp")[0] is False
+    assert gumroad_mcp.validate_gumroad_mcp_url("http://127.0.0.1:8000/mcp")[0] is False
+
+    # 2. OAuth callback strictly rejects forged / missing CSRF state (HTTP 400)
+    client = TestClient(app)
+    r_bad_cb = client.get("/api/gumroad/oauth/callback?code=fake123&state=forged_state")
+    assert r_bad_cb.status_code == 400
+
+    # 3. Verify Gumroad MCP sync + deduplicated verified sales ledger + ZERO raw token leak in /api/state
+    fake_tok = "gumroad_secret_token_xyz987654321"
+    monkeypatch.setenv("GUMROAD_ACCESS_TOKEN", fake_tok)
+    cfg = config.get_runtime_config()
+    cfg["gumroad_access_token"] = fake_tok
+    assert fake_tok not in config.redact_secrets(f"Bearer {fake_tok}")
+    assert agent.scan_content_for_security_issues(f"token = '{fake_tok}'", cfg=cfg)
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict, ct: str = "application/json", sid: str = ""):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = __import__("json").dumps(payload)
+            self.headers = {"content-type": ct}
+            if sid:
+                self.headers["Mcp-Session-Id"] = sid
+        def json(self):
+            return self._payload
+
+    class _FakeAsyncClient:
+        def __init__(self, *a, **kw): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def post(self, url, json=None, headers=None, **kw):
+            m = (json or {}).get("method")
+            if m == "initialize":
+                return _FakeResp(200, {"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {"name": "Gumroad Antigravity MCP"}}}, sid="sess_1")
+            if m == "notifications/initialized":
+                return _FakeResp(202, {})
+            if m == "tools/list":
+                return _FakeResp(200, {"jsonrpc": "2.0", "id": 2, "result": {"tools": [
+                    {"name": "list_products", "description": "List Gumroad products"},
+                    {"name": "list_sales", "description": "List Gumroad sales"},
+                    {"name": "get_user", "description": "Get profile"},
+                ]}})
+            if m == "tools/call":
+                tname = (json or {}).get("params", {}).get("name")
+                if tname == "get_user":
+                    return _FakeResp(200, {"jsonrpc": "2.0", "id": 3, "result": {"structuredContent": {"name": "Creator", "email": "creator@example.com"}}})
+                if tname == "list_products":
+                    return _FakeResp(200, {"jsonrpc": "2.0", "id": 4, "result": {"structuredContent": {"products": [
+                        {"id": "gp1", "name": "IndiaBill Pro v1.0", "price": 900, "formatted_price": "$9", "sales_count": 1, "sales_usd_cents": 900, "published": True, "short_url": "https://gumroad.com/l/indiabill"}
+                    ]}}})
+                if tname == "list_sales":
+                    return _FakeResp(200, {"jsonrpc": "2.0", "id": 5, "result": {"structuredContent": {"sales": [
+                        {"id": "sale_unique_001", "product_name": "IndiaBill Pro v1.0", "price": 900, "currency": "USD", "formatted_total_price": "$9.00", "created_at": "2026-12-31T14:00:00Z"}
+                    ]}}})
+            return _FakeResp(200, {"jsonrpc": "2.0", "result": {}})
+        async def get(self, url, headers=None, **kw):
+            return _FakeResp(200, {"payouts": [{"id": "po1", "amount": "9.00", "currency": "USD", "status": "payable", "created_at": "2026-12-31"}]})
+
+    products.ensure_default_products()
+    with patch("app.gumroad_mcp.get_runtime_config", return_value=cfg), patch("app.gumroad_mcp.httpx.AsyncClient", _FakeAsyncClient):
+        s1 = asyncio.run(gumroad_mcp.sync_gumroad_store())
+        s2 = asyncio.run(gumroad_mcp.sync_gumroad_store())  # Second sync MUST NOT double-count!
+
+    assert s1["mcp_ready"] is True
+    assert len(s1["mcp_tools"]) == 3
+    assert s1["total_sales_count"] == 1
+    assert s1["total_revenue_usd"] == 9.0
+    assert s1["total_revenue_inr"] > 0
+    # Ledger recorded the verified Gumroad sale EXACTLY ONCE (not twice!)
+    ledger_sum = db.get_ledger_summary(1000.0)
+    assert len(ledger_sum["entries"]) == 1
+    assert ledger_sum["entries"][0]["verification_source"] == "gumroad_verified"
+    assert s2["total_sales_count"] == 1
+
+    # /api/state exposes gumroad snapshot and NEVER leaks raw access token
+    r_state = client.get("/api/state")
+    assert r_state.status_code == 200
+    assert fake_tok not in r_state.text
+    assert "gumroad" in r_state.json()
+
+    # 4. Commercial Buyer ZIP Audit for IndiaBill Pro v1.0: ZERO personal/secret/bot leaks, 100% offline!
+    prods = products.ensure_default_products()
+    ib = next(p for p in prods if p["id"] == "prod_indiabill_pro")
+    zp = Path(ib["bundle_zip_path"])
+    assert zp.is_file() and zp.stat().st_size > 5000
+    forbidden_buyer_strings = (
+        "nilanjan",
+        "nilanjanguha",
+        "0xa1dac538",
+        "C:\\Nagarro",
+        "earn_agent.db",
+        "EarnAutopilot",
+        "EarnBounty",
+        "Generated by AI",
+        "cdn.jsdelivr.net",
+        "cdnjs.cloudflare.com",
+        "tailwindcss",
+    )
+    with zipfile.ZipFile(zp, "r") as zf:
+        names = set(zf.namelist())
+        assert {"app.html", "README_BUYER.txt"}.issubset(names)
+        for fname in names:
+            body = zf.read(fname).decode("utf-8", errors="ignore")
+            low = body.lower()
+            for bad in forbidden_buyer_strings:
+                assert bad.lower() not in low, f"Leaked '{bad}' inside buyer ZIP file {fname}!"
+            assert agent.scan_content_for_security_issues(body) == []
+        app_body = zf.read("app.html").decode("utf-8")
+        assert "escHtml(" in app_body and "safeCsvCell(" in app_body and "renderToCanvas" in app_body
+
+
+
 
 
 

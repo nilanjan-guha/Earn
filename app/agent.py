@@ -433,6 +433,9 @@ def scan_content_for_security_issues(text: str, cfg: dict[str, Any] | None = Non
         "hexbrain_api_key",
         "muapi_api_key",
         "telegram_api_hash",
+        "gumroad_access_token",
+        "gumroad_refresh_token",
+        "gumroad_client_secret",
         "user_upi_id",
     ]
     for k in secret_keys:

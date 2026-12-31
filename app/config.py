@@ -48,6 +48,11 @@ ALLOWED_ENV_KEYS = {
     "USER_UPI_ID",
     "USER_PAYEE_NAME",
     "USER_GMAIL_ADDRESS",
+    "GUMROAD_MCP_URL",
+    "GUMROAD_ACCESS_TOKEN",
+    "GUMROAD_REFRESH_TOKEN",
+    "GUMROAD_CLIENT_ID",
+    "GUMROAD_CLIENT_SECRET",
     "USD_PAYOUT_RAIL",
     "COINDCX_USDC_BSC",
     "COINDCX_USDC_ERC20",
@@ -180,6 +185,7 @@ def redact_secrets(text: str) -> str:
         "ABLITERATION_API_KEY", "GEMINI_API_KEY", "GEMINI_API_KEY_BACKUP", "OPENROUTER_API_KEY",
         "CLOUDFLARE_API_TOKEN", "FREELLMAPI_API_KEY", "DEVTO_API_KEY", "HEXBRAIN_API_KEY",
         "MUAPI_API_KEY", "TELEGRAM_API_HASH", "GITHUB_TOKEN", "GH_TOKEN",
+        "GUMROAD_ACCESS_TOKEN", "GUMROAD_REFRESH_TOKEN", "GUMROAD_CLIENT_SECRET",
     ):
         val = (env.get(k) or os.getenv(k) or "").strip()
         if val and len(val) >= 12 and val in out:
@@ -241,6 +247,11 @@ def get_runtime_config() -> dict[str, Any]:
         "user_upi_id": _get("USER_UPI_ID"),
         "user_payee_name": _get("USER_PAYEE_NAME"),
         "user_gmail_address": _get("USER_GMAIL_ADDRESS"),
+        "gumroad_mcp_url": _get("GUMROAD_MCP_URL", "https://gumroad.com/antigravity/v1/mcp") or "https://gumroad.com/antigravity/v1/mcp",
+        "gumroad_access_token": _get("GUMROAD_ACCESS_TOKEN"),
+        "gumroad_refresh_token": _get("GUMROAD_REFRESH_TOKEN"),
+        "gumroad_client_id": _get("GUMROAD_CLIENT_ID"),
+        "gumroad_client_secret": _get("GUMROAD_CLIENT_SECRET"),
         "usd_payout_rail": _get("USD_PAYOUT_RAIL", "stripe_connect") or "stripe_connect",
         "coindcx_usdc_bsc": _get("COINDCX_USDC_BSC"),
         "coindcx_usdc_erc20": _get("COINDCX_USDC_ERC20"),
@@ -294,6 +305,9 @@ def get_public_config() -> dict[str, Any]:
         "user_upi_id": cfg["user_upi_id"],
         "user_payee_name": cfg["user_payee_name"],
         "user_gmail_address": cfg["user_gmail_address"],
+        "gumroad_mcp_url": cfg["gumroad_mcp_url"],
+        "gumroad_connected": bool(cfg["gumroad_access_token"]),
+        "gumroad_token_preview": mask_secret(cfg["gumroad_access_token"]),
         "usd_payout_rail": cfg["usd_payout_rail"],
         "coindcx_usdc_bsc": cfg["coindcx_usdc_bsc"],
         "coindcx_usdc_erc20": cfg["coindcx_usdc_erc20"],
@@ -334,10 +348,14 @@ def update_env_values(updates: dict[str, str]) -> dict[str, Any]:
         elif key == "USER_GMAIL_ADDRESS" and clean_val:
             if not re.fullmatch(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}", clean_val):
                 raise ValueError("USER_GMAIL_ADDRESS must be a valid email address (e.g. name@gmail.com).")
-        elif key in {"ABLITERATION_API_URL", "ABLITERATION_BASE_URL", "HEXBRAIN_API_URL", "HEXBRAIN_MCP_URL"} and clean_val:
+        elif key in {"ABLITERATION_API_URL", "ABLITERATION_BASE_URL", "HEXBRAIN_API_URL", "HEXBRAIN_MCP_URL", "GUMROAD_MCP_URL"} and clean_val:
             ok, err = is_safe_public_http_url(clean_val, allow_loopback=False)
             if not ok:
                 raise ValueError(f"{key}: {err}")
+            if key == "GUMROAD_MCP_URL":
+                host = (urlparse(clean_val).hostname or "").lower().rstrip(".")
+                if host not in {"gumroad.com", "api.gumroad.com", "app.gumroad.com"}:
+                    raise ValueError("GUMROAD_MCP_URL must point to official gumroad.com domain.")
         elif key == "FREELLMAPI_URL" and clean_val:
             ok, err = is_safe_public_http_url(clean_val, allow_loopback=True)
             if not ok:

@@ -96,6 +96,14 @@ from app.freelance import (
     build_pitch_and_demo_for_lead,
     scan_freelance_leads,
 )
+from app.gumroad_mcp import (
+    complete_gumroad_oauth,
+    disconnect_gumroad,
+    get_cached_gumroad_state,
+    push_product_draft_via_mcp,
+    start_gumroad_oauth,
+    sync_gumroad_store,
+)
 from app.products import (
     ensure_default_products,
     generate_new_micro_product,
@@ -527,6 +535,12 @@ async def _trigger_bounty_scan(sources: list[str] | None = None) -> dict[str, An
             await auto_prepare_top_leads(max_count=1)
         except Exception as fexc:
             log_event(f"Client Gig Scout note: {fexc}", level="info", source="freelance")
+        # Engine C: Auto-sync connected Gumroad Antigravity MCP store & verified sales -> ledger!
+        try:
+            if get_runtime_config().get("gumroad_access_token"):
+                await sync_gumroad_store()
+        except Exception as gexc:
+            log_event(f"Gumroad MCP sync note: {gexc}", level="info", source="gumroad")
         await fetch_wallet_tracker(force=False)
         return res
     finally:
@@ -739,6 +753,8 @@ class SettingsUpdate(BaseModel):
     USER_UPI_ID: str | None = None
     USER_PAYEE_NAME: str | None = None
     USER_GMAIL_ADDRESS: str | None = None
+    GUMROAD_MCP_URL: str | None = None
+    GUMROAD_ACCESS_TOKEN: str | None = None
     USD_PAYOUT_RAIL: str | None = None
     COINDCX_USDC_ERC20: str | None = None
     COINDCX_USDC_BSC: str | None = None
@@ -1304,7 +1320,7 @@ async def get_state(status: str = "all", source: str = "all"):
                     "title": f"Ready to Sell (₹{int(prod['price_inr'])} / ${int(prod['price_usd'])}): {prod['name'][:52]}",
                     "reason": "Complete offline app, buyer ZIP, Gumroad listing copy & launch posts are ready! Upload ZIP once on Gumroad/Topmate to start earning directly without waiting on maintainers.",
                     "steps": ["Click '1. Download ZIP'", "Click '2. Copy Listing'", "Click 'Upload on Gumroad ↗' & click 'Done ✓'"],
-                    "url": "https://app.gumroad.com/products/new",
+                    "url": "https://gumroad.com/products/new",
                     "cta": "Upload on Gumroad ↗",
                     "product_id": prod["id"],
                     "inr": float(prod.get("price_inr") or 299.0),
@@ -1358,6 +1374,7 @@ async def get_state(status: str = "all", source: str = "all"):
         "failed_diagnostics": failed_diagnostics[:30],
         "freelance_leads": freelance_leads,
         "digital_products": digital_products,
+        "gumroad": get_cached_gumroad_state(),
         "needs_your_click": needs_your_click[:14],
         "earnings_pipeline": {
             "verified_onchain_live_inr": float(wallet.get("total_onchain_inr") or 0.0),
@@ -2291,3 +2308,82 @@ async def products_log_sale(product_id: str, payload: ProductSaleRequest):
         return {"ok": True, "product": updated}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# ---------- Gumroad Antigravity MCP OAuth + Live Store Sync Routes ----------
+
+@app.post("/api/gumroad/oauth/start")
+async def gumroad_oauth_start():
+    try:
+        return await start_gumroad_oauth()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
+
+
+@app.get("/api/gumroad/oauth/callback", response_class=HTMLResponse)
+async def gumroad_oauth_callback(
+    code: str = Query(default=""),
+    state: str = Query(default=""),
+    error: str = Query(default=""),
+):
+    if error:
+        safe_err = redact_secrets(error)[:180].replace("<", "&lt;")
+        return HTMLResponse(
+            f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>Gumroad Auth Cancelled</title>"
+            f"<link rel='stylesheet' href='/static/styles.css'></head>"
+            f"<body><main class='shell'><div class='panel'><h2>Gumroad Connection Cancelled</h2><p>{safe_err}</p>"
+            f"<p><a class='btn sm primary' href='http://127.0.0.1:8000/'>Return to Earn Autopilot</a></p></div></main></body></html>",
+            status_code=400,
+        )
+    try:
+        res = await complete_gumroad_oauth(code, state)
+        sync = res.get("sync") or {}
+        tools_n = len(sync.get("mcp_tools") or [])
+        prods_n = len(sync.get("products") or [])
+        sales_n = int(sync.get("total_sales_count") or 0)
+        return HTMLResponse(
+            f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
+            f"<meta http-equiv='refresh' content='2;url=http://127.0.0.1:8000/'>"
+            f"<title>Gumroad Connected</title><link rel='stylesheet' href='/static/styles.css'></head>"
+            f"<body><main class='shell'><div class='panel'><h2>Gumroad Antigravity MCP Connected!</h2>"
+            f"<p>Synced {tools_n} MCP tool(s) · {prods_n} product(s) · {sales_n} verified sale(s). Redirecting back to dashboard...</p>"
+            f"<p><a class='btn sm emerald' href='http://127.0.0.1:8000/'>Open Dashboard Now</a></p></div></main></body></html>"
+        )
+    except ValueError as exc:
+        safe_err = redact_secrets(str(exc))[:180].replace("<", "&lt;")
+        return HTMLResponse(
+            f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>Gumroad Auth Error</title>"
+            f"<link rel='stylesheet' href='/static/styles.css'></head>"
+            f"<body><main class='shell'><div class='panel'><h2>OAuth State Verification Failed</h2><p>{safe_err}</p>"
+            f"<p><a class='btn sm primary' href='http://127.0.0.1:8000/'>Back to Dashboard</a></p></div></main></body></html>",
+            status_code=400,
+        )
+    except Exception as exc:
+        safe_err = redact_secrets(str(exc))[:220].replace("<", "&lt;")
+        return HTMLResponse(
+            f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>Gumroad Auth Error</title>"
+            f"<link rel='stylesheet' href='/static/styles.css'></head>"
+            f"<body><main class='shell'><div class='panel'><h2>Gumroad Connection Error</h2><p>{safe_err}</p>"
+            f"<p><a class='btn sm primary' href='http://127.0.0.1:8000/'>Back to Dashboard</a></p></div></main></body></html>",
+            status_code=400,
+        )
+
+
+@app.post("/api/gumroad/sync")
+async def gumroad_sync_now():
+    return await sync_gumroad_store()
+
+
+@app.post("/api/gumroad/disconnect")
+async def gumroad_disconnect_now():
+    return disconnect_gumroad()
+
+
+@app.post("/api/gumroad/draft/{product_id}")
+async def gumroad_draft_product(product_id: str):
+    if not PRODUCT_ID_RE.fullmatch(product_id):
+        raise HTTPException(status_code=400, detail="Invalid product ID format")
+    try:
+        return await push_product_draft_via_mcp(product_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
