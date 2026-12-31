@@ -71,6 +71,7 @@ def scrub_personal_identity(text: str, cfg: dict[str, Any] | None = None) -> str
     c = cfg or get_runtime_config()
     brand = str(c.get("outreach_brand_name") or "DevCraft Studio").strip()
     out = redact_secrets(text)
+    out = re.sub(r"\(\s*https?://(?:www\.)?github\.com/[a-zA-Z0-9._\-]+(?:/[a-zA-Z0-9._\-]+)?\s*\)", "", out, flags=re.IGNORECASE)
     out = re.sub(r"https?://(?:www\.)?github\.com/[a-zA-Z0-9._\-]+(?:/[a-zA-Z0-9._\-]+)?", "", out, flags=re.IGNORECASE)
     out = re.sub(r"\bgithub\.com/[a-zA-Z0-9._\-]+\b", "", out, flags=re.IGNORECASE)
     out = re.sub(r"@[a-zA-Z0-9._\-]*nilanjan[a-zA-Z0-9._\-]*", brand, out, flags=re.IGNORECASE)
@@ -79,7 +80,7 @@ def scrub_personal_identity(text: str, cfg: dict[str, Any] | None = None) -> str
             out = re.sub(re.escape(tok), "", out, flags=re.IGNORECASE)
         else:
             out = re.sub(rf"\b{re.escape(tok)}\b", brand, out, flags=re.IGNORECASE)
-    # Remove dangling phrases left behind after stripping GitHub/personal references
+    # Remove dangling phrases left behind after stripping GitHub/personal references (NEVER strip JS '()'!)
     out = re.sub(
         r"(?:You can (?:view|see|check) (?:my|our) work at|Check out (?:my|our) GitHub at|My GitHub is)\s*[.,;:]?\s*",
         "",
@@ -87,10 +88,11 @@ def scrub_personal_identity(text: str, cfg: dict[str, Any] | None = None) -> str
         flags=re.IGNORECASE,
     )
     out = re.sub(rf"\bI['’]?m\s+{re.escape(brand)}\b", f"We are {brand}", out, flags=re.IGNORECASE)
-    out = re.sub(r"\(\s*\)", "", out)
-    out = re.sub(r"\s+([.,;:!?])", r"\1", out)
+    if "<html" not in out.lower() and "<script" not in out.lower():
+        out = re.sub(r"\s+([.,;:!?])", r"\1", out)
+        out = re.sub(r"[ \t]{2,}", " ", out)
     out = re.sub(r"[A-Za-z]:\\(?:Users|Nagarro)\\[^\s'\"<>]+", "", out, flags=re.IGNORECASE)
-    return re.sub(r"[ \t]{2,}", " ", out).strip()
+    return out.strip()
 
 
 def wrap_readonly_client_demo(raw_html: str, title: str, cfg: dict[str, Any] | None = None) -> str:

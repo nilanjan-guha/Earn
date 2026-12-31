@@ -123,6 +123,12 @@ from app.products import (
     generate_new_micro_product,
     record_product_sale,
 )
+from app.productizer import (
+    auto_productize_best_demos,
+    productize_lead_demo,
+    publish_all_ready_on_gumroad,
+    render_storefront_html,
+)
 from app.prices import estimate_bounty_inr, fetch_live_inr_rates, get_cached_inr_rates
 from app.scanner import (
     compute_skill_fit,
@@ -556,9 +562,10 @@ async def _trigger_bounty_scan(sources: list[str] | None = None) -> dict[str, An
                     await auto_send_ready_outreach(max_count=2)
         except Exception as fexc:
             log_event(f"Client Gig Scout note: {fexc}", level="info", source="freelance")
-        # Engine C: Auto-sync connected Gumroad Antigravity MCP store & verified sales -> ledger!
+        # Engine C: Auto-sync connected Gumroad Antigravity MCP store, productize 1 top demo/cycle & sync sales -> ledger!
         try:
             if get_runtime_config().get("gumroad_access_token"):
+                await auto_productize_best_demos(max_count=1, push_gumroad_draft=True)
                 await sync_gumroad_store()
         except Exception as gexc:
             log_event(f"Gumroad MCP sync note: {gexc}", level="info", source="gumroad")
@@ -741,7 +748,7 @@ async def security_and_cache_middleware(request: Request, call_next):
             "script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; "
             "base-uri 'none'; frame-ancestors 'none'; object-src 'none'"
         )
-    elif path.endswith("/invoice"):
+    elif path.endswith("/invoice") or path == "/store":
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
             "script-src 'none'; connect-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'none'"
@@ -2512,6 +2519,37 @@ async def gumroad_publish_product_now(product_id: str):
         return await attach_files_and_publish_via_mcp(product_id)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
+
+
+@app.post("/api/gumroad/publish-all")
+async def gumroad_publish_all_ready():
+    try:
+        return await publish_all_ready_on_gumroad()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
+
+
+@app.post("/api/products/productize-batch")
+async def products_productize_batch(max_count: int = Query(default=3, ge=1, le=5)):
+    try:
+        return await auto_productize_best_demos(max_count=max_count, push_gumroad_draft=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
+
+
+@app.post("/api/products/productize-lead/{lead_id}")
+async def products_productize_single_lead(lead_id: str):
+    if not LEAD_ID_RE.fullmatch(lead_id):
+        raise HTTPException(status_code=400, detail="Invalid lead ID format")
+    try:
+        return await productize_lead_demo(lead_id, push_gumroad_draft=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
+
+
+@app.get("/store", response_class=HTMLResponse)
+async def public_storefront():
+    return HTMLResponse(render_storefront_html())
 
 
 # ---------- Anonymous Read-Only Demo Showcase & Separate Outreach Mailer Routes ----------

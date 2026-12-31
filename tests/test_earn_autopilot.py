@@ -1286,6 +1286,58 @@ def test_anonymous_outreach_privacy_shield_readonly_demo_smtp_and_imap_reply(tmp
     assert any(a["kind"] == "CLIENT REPLIED" for a in st["needs_your_click"])
 
 
+def test_demo_productizer_whitelabel_and_storefront(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_productizer.db")
+    db.init_db()
+    from app import demo_publisher, freelance, productizer, products
+    from app.main import app
+
+    monkeypatch.setattr(productizer, "PRODUCTS_DIR", tmp_path / "products")
+    productizer.PRODUCTS_DIR.mkdir(parents=True, exist_ok=True)
+
+    # 1. White-label removes read-only preview bar, third-party employer brand, personal identity & external CDN
+    dirty_demo = (
+        '<!DOCTYPE html><html><head><title>GitLab Prototype</title>'
+        '<script src="https://evil.cdn/x.js"></script></head><body>'
+        '<div id="__ro_preview_bar">READ-ONLY PREVIEW</div>'
+        '<script>(function(){document.addEventListener("submit",function(e){e.preventDefault();},true);})();</script>'
+        '<h1>GitLab Workflow Runner by Nilanjan Guha (https://github.com/nilanjan-guha)</h1>'
+        '<script>function runSim(x){ return x + 1; }</script>'
+        + ("<!-- rich interactive ui -->\n" * 200)
+        + "</body></html>"
+    )
+    cleaned = productizer.white_label_demo_html(dirty_demo, "FlowState Studio — Offline Workflow Simulator", company_to_strip="GitLab")
+    assert "READ-ONLY PREVIEW" not in cleaned
+    assert "GitLab" not in cleaned
+    assert "evil.cdn" not in cleaned
+    assert demo_publisher.find_personal_identity_leaks(cleaned) == []
+    js_ok, _ = productizer._verify_html_js_syntax(cleaned)
+    assert js_ok is True
+
+    # 2. Productize lead demo packages clean buyer ZIP + registers in digital_products
+    demo_file = tmp_path / "demo.html"
+    demo_file.write_text(dirty_demo, encoding="utf-8")
+    lead = freelance.add_manual_client_lead(title="Workflow Engine", description="Build state machine", company="GitLab")
+    db.update_freelance_lead(lead["id"], {"demo_path": str(demo_file), "demo_summary": "State machine visualizer"})
+
+    fake_ai = AsyncMock(return_value={"text": '{"name":"FlowState Studio — Offline State Machine","tagline":"Simulate workflows offline.","price_usd":7,"price_inr":249,"tags":["workflow","offline"],"description":"Great offline workflow simulator.","launch_post":"Check out FlowState Studio!"}'})
+    with patch("app.productizer.generate_ai_response", new=fake_ai):
+        res = asyncio.run(productizer.productize_lead_demo(lead["id"], push_gumroad_draft=False))
+    prod = res["product"]
+    assert prod["name"].startswith("FlowState Studio")
+    assert Path(prod["bundle_zip_path"]).is_file()
+    assert Path(prod["preview_file"]).is_file()
+
+    # 3. Unified Storefront /store lists products with Gumroad + UPI buttons & strict CSP
+    products.ensure_default_products()
+    client = TestClient(app)
+    r_store = client.get("/store")
+    assert r_store.status_code == 200
+    assert "FlowState Studio" in r_store.text
+    assert "script-src 'none'" in r_store.headers.get("content-security-policy", "")
+
+
+
 
 
 

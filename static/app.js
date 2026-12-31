@@ -1296,6 +1296,13 @@ function renderProductsTab() {
   const prods = Array.isArray(state.digital_products) ? state.digital_products : [];
   const totalRev = prods.reduce((s, p) => s + Number(p.revenue_inr || 0), 0);
   const totalSales = prods.reduce((s, p) => s + Number(p.sales_count || 0), 0);
+  const readyProdsCount = prods.filter((p) => p.status === "built").length;
+  const pubAllBtn = document.getElementById("btn-publish-all-gumroad");
+  if (pubAllBtn) {
+    const showPubAll = Boolean(state?.gumroad?.connected && readyProdsCount > 0);
+    pubAllBtn.classList.toggle("hidden", !showPubAll);
+    pubAllBtn.textContent = `Publish All Live (${readyProdsCount}) ✓`;
+  }
   if (cntEl) cntEl.textContent = String(prods.length);
   if (sumEl) {
     sumEl.textContent = `${prods.length} ship-ready tool(s) · ${totalSales} sales · ${fmtInr(totalRev)} revenue`;
@@ -2780,6 +2787,43 @@ document.getElementById("add-gig-form")?.addEventListener("submit", async (ev) =
     toast(`Error: ${err.message}`, 4500);
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = "Build Pitch & Demo"; }
+  }
+});
+
+document.getElementById("btn-productize-demos")?.addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  busyActions++;
+  btn.disabled = true;
+  btn.textContent = "Packaging & Uploading...";
+  toast("White-labeling top built apps, verifying JS, and pushing Gumroad drafts via MCP...", 5000);
+  try {
+    const res = await api("/api/products/productize-batch?max_count=3", { method: "POST" });
+    toast(`Productized ${res.created || 0} commercial app(s) & uploaded drafts with files to Gumroad!`, 5500);
+    await refresh();
+  } catch (err) {
+    toast(`Productize error: ${err.message}`, 5000);
+  } finally {
+    busyActions = Math.max(0, busyActions - 1);
+    btn.disabled = false;
+    btn.textContent = "Auto-Sell Demos (+3)";
+  }
+});
+
+document.getElementById("btn-publish-all-gumroad")?.addEventListener("click", async (e) => {
+  if (!confirm("Attach all verified offline buyer files and PUBLISH every ready product LIVE for sale on Gumroad (USD -> INR bank payouts)?")) return;
+  const btn = e.currentTarget;
+  busyActions++;
+  btn.disabled = true;
+  btn.textContent = "Publishing Live...";
+  try {
+    const res = await api("/api/gumroad/publish-all", { method: "POST" });
+    toast(`PUBLISHED ${res.published_count || 0} product(s) LIVE on Gumroad!`, 6000);
+    await refresh();
+  } catch (err) {
+    toast(`Publish All error: ${err.message}`, 5500);
+  } finally {
+    busyActions = Math.max(0, busyActions - 1);
+    btn.disabled = false;
   }
 });
 

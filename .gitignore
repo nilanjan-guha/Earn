@@ -6,7 +6,9 @@
 *.db-wal
 *.db-journal
 *.sqlite3
-products/*/*.zip
+products/*
+!products/indiabill-upi-kit/
+products/indiabill-upi-kit/*.zip
 __pycache__/
 *.pyc
 deliverables/
