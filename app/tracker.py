@@ -749,9 +749,13 @@ async def sync_upstream_bounty_statuses(max_checks: int = 12) -> dict[str, Any]:
                     continue
                 owner, repo, pr_num = pm.group(1), pm.group(2), pm.group(3)
                 job_now = get_job(ag["bounty_id"]) or {}
-                existing_act_url = str(job_now.get("action_url") or "").strip()
+                existing_act_url = str(job_now.get("action_url") or "").strip().replace("/en/bounty/view?id=", "/en/bounty/view/")
                 click_st = str(job_now.get("human_click_status") or "").strip()
                 is_bh = job_now.get("source") == "bountyhub_bounty"
+                if is_bh:
+                    bh_live = bh_status_by_url.get(str(job_now.get("url") or "").rstrip("/")) or {}
+                    if bh_live.get("id"):
+                        existing_act_url = f"https://www.bountyhub.dev/en/bounty/view/{bh_live['id']}"
                 try:
                     pr_r = await client.get(f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_num}")
                     if pr_r.status_code in {403, 429}:

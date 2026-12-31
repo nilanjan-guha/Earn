@@ -423,6 +423,7 @@ function renderHumanActionCenter(actions, scanner) {
                 ${a.pitch_copy ? `<button type="button" class="btn sm primary" data-copy-raw="${esc(a.pitch_copy)}" data-copy-lbl="Anonymous Pitch">1. Copy Pitch</button>` : ""}
                 ${a.demo_url ? `<a class="btn sm" href="${esc(a.demo_url)}" target="_blank" rel="noopener noreferrer">Preview as Client ↗</a>` : ""}
                 ${a.can_smtp_send && a.lead_id ? `<button type="button" class="btn sm btn-blink emerald" data-smtp-send="${esc(a.lead_id)}">Send Anonymous Mail</button>` : ""}
+                ${a.mcp_publish_all ? `<button type="button" class="btn sm btn-blink emerald" data-mcp-publish-all="1">Publish All Live via MCP (${Number(a.unpublished_count || 0)}) &check;</button>` : ""}
                 ${a.product_id ? `<a class="btn sm primary" href="/api/products/${esc(a.product_id)}/zip" target="_blank" rel="noopener noreferrer">1. ZIP</a>` : ""}
                 ${a.product_id ? `<button type="button" class="btn sm" data-copy-prod-listing="${esc(a.product_id)}">2. Copy Listing</button>` : ""}
                 ${a.has_kit && a.agent_id ? `<button type="button" class="btn sm primary" data-copy-kit="${esc(a.agent_id)}">1. Copy Kit</button>` : ""}
@@ -439,6 +440,25 @@ function renderHumanActionCenter(actions, scanner) {
 
   el.querySelectorAll("[data-copy-raw]").forEach((btn) => {
     btn.addEventListener("click", () => copyText(btn.dataset.copyRaw || "", btn.dataset.copyLbl || "URL"));
+  });
+
+  el.querySelectorAll("[data-mcp-publish-all]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      busyActions++;
+      btn.disabled = true;
+      btn.textContent = "Publishing via MCP...";
+      toast("Attaching verified offline files & publishing all products LIVE via Gumroad MCP...", 4500);
+      try {
+        const res = await api("/api/gumroad/publish-all", { method: "POST" });
+        toast(`PUBLISHED ${res.published_count || 0} product(s) LIVE on Gumroad via MCP!`, 6000);
+        await refresh();
+      } catch (err) {
+        toast(`MCP Publish error: ${err.message}`, 5500);
+        btn.disabled = false;
+      } finally {
+        busyActions = Math.max(0, busyActions - 1);
+      }
+    });
   });
 
   el.querySelectorAll("[data-smtp-send]").forEach((btn) => {
@@ -774,6 +794,7 @@ function renderEarningsTab() {
               <div class="card-actions">
                 <span class="repo-tag">${it.steps ? esc(it.steps[0] || "") : ""}</span>
                 <div class="action-group">
+                  ${it.mcp_publish_all ? `<button type="button" class="btn xs btn-blink emerald" data-mcp-publish-all="1">Publish All via MCP (${Number(it.unpublished_count || 0)}) &check;</button>` : ""}
                   ${it.has_kit && it.agent_id ? `<button type="button" class="btn xs primary" data-copy-kit="${esc(it.agent_id)}">Copy Kit</button>` : ""}
                   ${href ? `<a class="btn xs btn-blink ${isCrit ? "emerald" : ""}" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(it.cta || "Open ↗")}</a>` : ""}
                   <button type="button" class="btn xs" data-dismiss-action="${esc(it.action_key)}" data-dismiss-bounty="${esc(it.bounty_id || "")}" data-dismiss-agent="${esc(it.agent_id || "")}" data-dismiss-kind="${esc(it.kind || "")}">Done &check;</button>
@@ -912,6 +933,23 @@ function renderEarningsTab() {
         await copyText(await res.text(), "Paste-ready Portal Submit Kit");
       } catch (err) {
         toast(`Copy Kit error: ${err.message}`);
+      }
+    });
+  });
+  box.querySelectorAll("[data-mcp-publish-all]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      busyActions++;
+      btn.disabled = true;
+      btn.textContent = "Publishing via MCP...";
+      try {
+        const res = await api("/api/gumroad/publish-all", { method: "POST" });
+        toast(`PUBLISHED ${res.published_count || 0} product(s) LIVE on Gumroad via MCP!`, 6000);
+        await refresh();
+      } catch (err) {
+        toast(`MCP Publish error: ${err.message}`, 5500);
+        btn.disabled = false;
+      } finally {
+        busyActions = Math.max(0, busyActions - 1);
       }
     });
   });
@@ -1297,6 +1335,12 @@ function renderProductsTab() {
   const totalRev = prods.reduce((s, p) => s + Number(p.revenue_inr || 0), 0);
   const totalSales = prods.reduce((s, p) => s + Number(p.sales_count || 0), 0);
   const readyProdsCount = prods.filter((p) => p.status === "built").length;
+  const autoPubBtn = document.getElementById("btn-gumroad-autopub");
+  if (autoPubBtn) {
+    const on = Boolean(state?.scanner?.auto_publish_gumroad_mcp);
+    autoPubBtn.textContent = on ? "Auto-Publish MCP: ON" : "Auto-Publish MCP: OFF";
+    autoPubBtn.className = `btn xs ${on ? "emerald" : ""}`;
+  }
   const pubAllBtn = document.getElementById("btn-publish-all-gumroad");
   if (pubAllBtn) {
     const showPubAll = Boolean(state?.gumroad?.connected && readyProdsCount > 0);
@@ -2787,6 +2831,20 @@ document.getElementById("add-gig-form")?.addEventListener("submit", async (ev) =
     toast(`Error: ${err.message}`, 4500);
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = "Build Pitch & Demo"; }
+  }
+});
+
+document.getElementById("btn-gumroad-autopub")?.addEventListener("click", async () => {
+  try {
+    const next = !state?.scanner?.auto_publish_gumroad_mcp;
+    await api("/api/autopilot/config", {
+      method: "POST",
+      body: JSON.stringify({ auto_publish_gumroad_mcp: next }),
+    });
+    toast(next ? "Gumroad MCP Auto-Publish ON — drafts automatically go LIVE via MCP!" : "Gumroad MCP Auto-Publish OFF (draft-only mode)", 4500);
+    await refresh();
+  } catch (err) {
+    toast(`Toggle error: ${err.message}`, 4500);
   }
 });
 

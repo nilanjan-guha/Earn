@@ -399,7 +399,7 @@ def test_bountyhub_usd_inr_rail_and_nsfw_filtering():
     assert item["source"] == "bountyhub_bounty"
     assert item["chain_match"] == "usd_inr_rail"
     assert item["legit_status"] == "LEGIT_ESCROWED"
-    assert item["action_url"] == "https://www.bountyhub.dev/en/bounty/view?id=bh_clean_1"
+    assert item["action_url"] == "https://www.bountyhub.dev/en/bounty/view/bh_clean_1"
     assert item["win_score"] >= 70
 
 
@@ -466,7 +466,7 @@ def test_bountyhub_gate5_and_claim_action_in_state(tmp_path: Path, monkeypatch: 
     bh_actions = [a for a in body["needs_your_click"] if a["kind"] == "CLAIM BOUNTYHUB"]
     assert len(bh_actions) == 1
     assert bh_actions[0]["pr_url_copy"] == "https://github.com/acme/clean-ts/pull/42"
-    assert bh_actions[0]["url"] == "https://www.bountyhub.dev/en/bounty/view?id=bh_clean_1"
+    assert bh_actions[0]["url"] == "https://www.bountyhub.dev/en/bounty/view/bh_clean_1"
 
 
 def test_algora_scanner_and_auto_claim_pr_body():
@@ -830,8 +830,12 @@ def test_three_revenue_engines_end_to_end(tmp_path: Path, monkeypatch: pytest.Mo
     assert r_demo.status_code == 200
     assert "Live Demo" in r_demo.text
 
-    # Unified /api/state surfaces BOTH blinking SEND PITCH (Engine B) and PUBLISH PRODUCT (Engine C) + Engine A escrow_only_mode
-    r_state = client.get("/api/state")
+    # Unified /api/state surfaces blinking SEND PITCH when SMTP mailbox ready + GUMROAD MCP (or manual PUBLISH PRODUCT when disconnected)
+    with (
+        patch("app.main.is_outreach_mailbox_ready", return_value=(True, "ok")),
+        patch("app.main.get_cached_gumroad_state", return_value={"connected": False, "mcp_ready": False, "products": [], "sales": []}),
+    ):
+        r_state = client.get("/api/state")
     assert r_state.status_code == 200
     st = r_state.json()
     assert "escrow_only_mode" in st["scanner"]
@@ -1335,6 +1339,43 @@ def test_demo_productizer_whitelabel_and_storefront(tmp_path: Path, monkeypatch:
     assert r_store.status_code == 200
     assert "FlowState Studio" in r_store.text
     assert "script-src 'none'" in r_store.headers.get("content-security-policy", "")
+
+
+def test_bountyhub_url_repair_and_gumroad_mcp_banner_automation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_bh_mcp.db")
+    db.init_db()
+    from app import main as app_main, products
+
+    # 1. Legacy BountyHub query-param URL (/en/bounty/view?id=X) gets repaired automatically to /en/bounty/view/X
+    db.upsert_discovered_job(
+        {
+            "id": "gh_bh_fix",
+            "source": "bountyhub_bounty",
+            "title": "Fix Soroban macro",
+            "company": "acme/soroban",
+            "url": "https://github.com/acme/soroban/issues/2",
+            "budget_text": "$10 USD",
+            "description": "Claim Portal: https://www.bountyhub.dev/en/bounty/view?id=8c7d03d0-e82d-49a7-93c1-3ddc756c7cbb",
+            "action_url": "https://www.bountyhub.dev/en/bounty/view?id=8c7d03d0-e82d-49a7-93c1-3ddc756c7cbb",
+        }
+    )
+    db.init_db()
+    fixed = db.get_job("gh_bh_fix")
+    assert fixed["action_url"] == "https://www.bountyhub.dev/en/bounty/view/8c7d03d0-e82d-49a7-93c1-3ddc756c7cbb"
+    assert "/en/bounty/view/8c7d03d0-e82d-49a7-93c1-3ddc756c7cbb" in fixed["description"]
+
+    # 2. When Gumroad MCP is connected, /api/state NEVER emits manual 'Upload on Gumroad' cards — only MCP Publish All!
+    products.ensure_default_products()
+    with patch("app.main.get_cached_gumroad_state", return_value={"connected": True, "mcp_ready": True, "products": [], "sales": []}):
+        client = TestClient(app_main.app)
+        st = client.get("/api/state").json()
+    actions = st["needs_your_click"]
+    assert not [a for a in actions if a.get("kind") == "PUBLISH PRODUCT"]
+    mcp_cards = [a for a in actions if a.get("mcp_publish_all")]
+    assert len(mcp_cards) == 1
+    assert mcp_cards[0]["kind"] == "GUMROAD MCP"
+    assert not mcp_cards[0].get("product_id")
+
 
 
 

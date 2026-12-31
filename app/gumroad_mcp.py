@@ -673,23 +673,36 @@ async def sync_gumroad_store() -> dict[str, Any]:
             }
         )
 
-    # Auto-link any live Gumroad product matching our local digital_products (e.g. IndiaBill Pro)
-    local_prods = list_digital_products(limit=20)
+    # Auto-link any live Gumroad product matching our local digital_products (exact permalink or title match!)
+    local_prods = list_digital_products(limit=30)
     for lp in local_prods:
         lp_low = lp["name"].lower()
+        lp_url = str(lp.get("store_url") or "").strip().rstrip("/")
+        lp_perm = lp_url.rsplit("/l/", 1)[-1].lower() if "/l/" in lp_url else ""
+        matched_gp = None
         for gp in clean_products:
+            gp_perm = str(gp.get("permalink") or "").strip().lower()
             gp_low = gp["name"].lower()
-            if ("indiabill" in lp_low and "indiabill" in gp_low) or (lp_low[:16] in gp_low):
-                updates: dict[str, Any] = {}
-                if gp["url"] and not lp.get("store_url"):
-                    updates["store_url"] = gp["url"]
-                if gp["published"] and lp.get("status") == "built":
-                    updates["status"] = "published"
-                if gp["sales_count"] > int(lp.get("sales_count") or 0):
-                    updates["sales_count"] = gp["sales_count"]
-                    updates["revenue_inr"] = round(gp["sales_usd"] * usd_inr, 2)
-                if updates:
-                    update_digital_product(lp["id"], updates)
+            if lp_perm and gp_perm and lp_perm == gp_perm:
+                matched_gp = gp
+                break
+            if ("indiabill" in lp_low and "indiabill" in gp_low) or (lp_low[:18] in gp_low):
+                matched_gp = gp
+                break
+        if matched_gp:
+            updates: dict[str, Any] = {}
+            if matched_gp["url"] and lp_url != matched_gp["url"].rstrip("/"):
+                updates["store_url"] = matched_gp["url"]
+            if matched_gp["published"] and lp.get("status") != "published":
+                updates["status"] = "published"
+            elif (not matched_gp["published"]) and lp.get("status") == "published":
+                # Keep local DB strictly honest with Gumroad live state (avoid false PUBLISHED badge when still DRAFT on Gumroad)
+                updates["status"] = "built"
+            if matched_gp["sales_count"] > int(lp.get("sales_count") or 0):
+                updates["sales_count"] = matched_gp["sales_count"]
+                updates["revenue_inr"] = round(matched_gp["sales_usd"] * usd_inr, 2)
+            if updates:
+                update_digital_product(lp["id"], updates)
 
     acct_raw = res["account"] or {}
     selling = acct_raw.get("selling_status") if isinstance(acct_raw.get("selling_status"), dict) else {}
@@ -806,6 +819,90 @@ async def push_product_draft_via_mcp(product_id: str) -> dict[str, Any]:
         return {"created": True, "tool": create_tool, "result": result, "dashboard_url": "https://gumroad.com/products"}
 
 
+async def _attach_html_or_text_file_via_mcp(
+    mcp: GumroadMCPClient,
+    client: httpx.AsyncClient,
+    gid: str,
+    t_add_file: str,
+    filename: str,
+    display_name: str,
+    content: str,
+) -> bool:
+    """
+    Attach a buyer file via Gumroad MCP `add_file`:
+    - Native text formats (.txt, .md, .csv, .json) upload inline via `content`.
+    - Interactive `.html` offline apps stage via an ephemeral secret GitHub Gist (2s),
+      ingest directly into Gumroad's private buyer S3 via `add_file(url=...)`, and
+      ALWAYS delete the temporary gist immediately in `finally:` (zero leaks left online!).
+    """
+    low_fn = filename.lower()
+    if low_fn.endswith((".md", ".markdown", ".txt", ".csv", ".json", ".ics", ".srt", ".vtt")):
+        await mcp.call_tool(
+            client,
+            t_add_file,
+            {"id": gid, "content": content, "filename": filename, "display_name": display_name},
+        )
+        return True
+
+    # For .html apps: ingest real HTML into Gumroad private S3 via 2-second ephemeral secret Gist!
+    gh_tok = (get_runtime_config().get("github_token") or "").strip()
+    if not gh_tok:
+        try:
+            import subprocess
+            gh_tok = subprocess.check_output(["gh", "auth", "token"], text=True, timeout=6).strip()
+        except Exception:
+            gh_tok = ""
+
+    if gh_tok:
+        gh_headers = {
+            "Authorization": f"Bearer {gh_tok}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "dev-workspace/1.0",
+        }
+        gist_id = ""
+        try:
+            gr = await client.post(
+                "https://api.github.com/gists",
+                headers=gh_headers,
+                json={"description": "gumroad-mcp-staging", "public": False, "files": {filename: {"content": content}}},
+            )
+            if gr.status_code == 201:
+                gdata = gr.json()
+                gist_id = str(gdata.get("id") or "")
+                raw_url = str(((gdata.get("files") or {}).get(filename) or {}).get("raw_url") or "")
+                if raw_url:
+                    await mcp.call_tool(
+                        client,
+                        t_add_file,
+                        {"id": gid, "url": raw_url, "display_name": display_name},
+                    )
+                    return True
+        finally:
+            if gist_id:
+                try:
+                    await client.delete(f"https://api.github.com/gists/{gist_id}", headers=gh_headers)
+                except Exception:
+                    pass
+
+    # Fallback if no GitHub token available: upload as .txt so Gumroad MCP never rejects the extension
+    fallback_fn = filename + ".txt"
+    await mcp.call_tool(
+        client,
+        t_add_file,
+        {"id": gid, "content": content, "filename": fallback_fn, "display_name": f"{display_name} (Rename .txt to .html)"},
+    )
+    return True
+
+
+def _pick_gumroad_category(name: str, tagline: str = "") -> str:
+    blob = f"{name} {tagline}".lower()
+    if any(k in blob for k in ("invoice", "gst", "tax", "upi", "billing", "accounting")):
+        return "business-and-money/accounting"
+    if any(k in blob for k in ("outreach", "crm", "client", "broker", "vip", "sales", "lead", "marketing")):
+        return "business-and-money/marketing-and-sales"
+    return "software-development"
+
+
 async def attach_files_and_publish_via_mcp(product_id: str, gumroad_product_id: str = "") -> dict[str, Any]:
     """
     Complete end-to-end Gumroad MCP publishing flow (user-confirmed):
@@ -845,9 +942,12 @@ async def attach_files_and_publish_via_mcp(product_id: str, gumroad_product_id: 
             lp_res = await mcp.call_tool(client, "list_products", {})
             gprods = _extract_list_from_payload(lp_res, ("products", "items"))
             low_name = prod["name"].lower()
+            lp_url = str(prod.get("store_url") or "").strip().rstrip("/")
+            lp_perm = lp_url.rsplit("/l/", 1)[-1].lower() if "/l/" in lp_url else ""
             for gp in gprods:
+                gp_perm = str(gp.get("permalink") or "").strip().lower()
                 gn = str(gp.get("name") or "").lower()
-                if ("indiabill" in low_name and "indiabill" in gn) or (low_name[:18] in gn):
+                if (lp_perm and gp_perm and lp_perm == gp_perm) or ("indiabill" in low_name and "indiabill" in gn) or (low_name[:18] in gn):
                     gid = str(gp.get("id") or "")
                     break
         if not gid:
@@ -862,38 +962,56 @@ async def attach_files_and_publish_via_mcp(product_id: str, gumroad_product_id: 
         if not gid:
             raise RuntimeError("Could not find or create matching Gumroad product ID.")
 
-        # Attach clean offline buyer files via add_file (skip duplicates)
+        # Attach clean offline buyer files via add_file (real .html via ephemeral S3 ingest + .txt Quick Start!)
         existing_files_res = await mcp.call_tool(client, "list_files", {"id": gid})
         existing_names = {str(f.get("name") or "").lower() for f in _extract_list_from_payload(existing_files_res, ("files",))}
         attached: list[str] = []
 
         slug_prefix = str(prod.get("slug") or "app").replace("-", "_")
+        html_disp = f"{prod['name'].split('—')[0].strip()} (Offline App).html"
         files_to_attach = [
-            (f"{slug_prefix}.html", f"{prod['name'].split('—')[0].strip()} (Offline App)", app_html_path.read_text(encoding="utf-8")),
+            (f"{slug_prefix}.html", html_disp, app_html_path.read_text(encoding="utf-8")),
         ]
         if readme_path.is_file():
-            files_to_attach.append(("README_Quick_Start.txt", "Quick Start Guide", readme_path.read_text(encoding="utf-8")))
+            files_to_attach.append(("README_Quick_Start.txt", "Quick Start Guide.txt", readme_path.read_text(encoding="utf-8")))
 
         t_add_file = _find_tool_name(tools, ("add_file",))
         if t_add_file:
             for fname, dname, content in files_to_attach:
-                if fname.lower() not in existing_names and dname.lower() not in existing_names:
-                    await mcp.call_tool(
-                        client,
-                        t_add_file,
-                        {"id": gid, "content": content, "filename": fname, "display_name": dname},
-                    )
+                already = (
+                    fname.lower() in existing_names
+                    or dname.lower() in existing_names
+                    or any(dname.split("(")[0].strip().lower() in ex for ex in existing_names if fname.endswith(".html"))
+                )
+                if not already:
+                    await _attach_html_or_text_file_via_mcp(mcp, client, gid, t_add_file, fname, dname, content)
                     attached.append(fname)
 
-        # Polish product summary, tags & receipt text via update_product
+        # Polish product summary, Discover category, product-specific tags & receipt text via update_product
         t_upd = _find_tool_name(tools, ("update_product",))
         if t_upd:
+            import re as _re
+
             desc_txt = listing_path.read_text(encoding="utf-8", errors="ignore")[:2800] if listing_path.is_file() else prod.get("tagline", "")
+            parsed_tags: list[str] = []
+            tm = _re.search(r"\*\*Tags:\*\*\s*(.+)", desc_txt)
+            if tm:
+                for raw_t in tm.group(1).split(","):
+                    clean_t = _re.sub(r"[^a-z0-9\-]", "", raw_t.strip().lower().replace(" ", "-"))[:20]
+                    if len(clean_t) >= 2:
+                        parsed_tags.append(clean_t)
+            if not parsed_tags:
+                parsed_tags = (
+                    ["india", "upi", "gst-invoice", "freelance", "invoice", "qr-code", "offline"]
+                    if "indiabill" in prod["name"].lower()
+                    else ["developer-tools", "offline", "productivity", "web-app", "lifetime"]
+                )
             upd_args: dict[str, Any] = {
                 "id": gid,
+                "category": _pick_gumroad_category(prod["name"], str(prod.get("tagline") or "")),
                 "summary": str(prod.get("tagline") or "100% offline lifetime software tool — zero subscription.")[:180],
                 "description": desc_txt,
-                "tags": ["india", "upi", "gst-invoice", "freelance", "invoice", "qr-code", "offline"],
+                "tags": parsed_tags[:8],
                 "additional_details": [
                     {"name": "Format", "value": "Offline Single-File App (HTML)"},
                     {"name": "License", "value": "Lifetime · Zero Subscription"},

@@ -99,7 +99,6 @@ from app.freelance import (
     DEMOS_DIR,
     add_manual_client_lead,
     auto_prepare_top_leads,
-    build_gmail_compose_url,
     build_pitch_and_demo_for_lead,
     scan_freelance_leads,
 )
@@ -166,6 +165,7 @@ class OrchestratorState:
         self.code_only_mode: bool = True  # Strictly autonomous coding bounties (BountyHub/Opire/GitHub PRs) — ZERO registration hackathons!
         self.escrow_only_mode: bool = True  # Engine A: focus solving/Auto-PR strictly on verified escrowed bounties (Opire/BountyHub/LEGIT_ESCROWED)
         self.outreach_auto_send_enabled: bool = False  # Engine B: autonomous anonymous sending via separate SMTP mailbox (user-toggleable)
+        self.auto_publish_gumroad_mcp: bool = True  # Engine C: auto-attach files & publish newly productized apps LIVE on Gumroad via MCP!
         self.daily_pr_cap: int = 0  # 0 = UNLIMITED (no daily limit when running!)
         self.min_auto_pr_score: int = 85
         self.auto_spawned_count: int = 0
@@ -207,6 +207,7 @@ class OrchestratorState:
         self.code_only_mode = _b("code_only_mode", True)
         self.escrow_only_mode = _b("escrow_only_mode", True)
         self.outreach_auto_send_enabled = _b("outreach_auto_send_enabled", False)
+        self.auto_publish_gumroad_mcp = _b("auto_publish_gumroad_mcp", True)
         self.daily_pr_cap = _i("daily_pr_cap", 0, 0, 200)
         self.min_auto_pr_score = _i("min_auto_pr_score", 85, 70, 98)
         self.last_scan_at = str(saved.get("last_scan_at") or "")
@@ -562,11 +563,18 @@ async def _trigger_bounty_scan(sources: list[str] | None = None) -> dict[str, An
                     await auto_send_ready_outreach(max_count=2)
         except Exception as fexc:
             log_event(f"Client Gig Scout note: {fexc}", level="info", source="freelance")
-        # Engine C: Auto-sync connected Gumroad Antigravity MCP store, productize 1 top demo/cycle & sync sales -> ledger!
+        # Engine C: Auto-sync connected Gumroad Antigravity MCP store, productize 1 top demo/cycle & auto-publish LIVE via MCP!
         try:
             if get_runtime_config().get("gumroad_access_token"):
-                await auto_productize_best_demos(max_count=1, push_gumroad_draft=True)
-                await sync_gumroad_store()
+                await auto_productize_best_demos(
+                    max_count=1,
+                    push_gumroad_draft=True,
+                    auto_publish=orch.auto_publish_gumroad_mcp,
+                )
+                if orch.auto_publish_gumroad_mcp:
+                    await publish_all_ready_on_gumroad()
+                else:
+                    await sync_gumroad_store()
         except Exception as gexc:
             log_event(f"Gumroad MCP sync note: {gexc}", level="info", source="gumroad")
         await fetch_wallet_tracker(force=False)
@@ -837,6 +845,7 @@ class AutopilotConfigUpdate(BaseModel):
     code_only_mode: bool | None = None
     escrow_only_mode: bool | None = None
     outreach_auto_send_enabled: bool | None = None
+    auto_publish_gumroad_mcp: bool | None = None
     daily_pr_cap: int | None = None
     min_auto_pr_score: int | None = None
 
@@ -1273,6 +1282,9 @@ async def get_state(status: str = "all", source: str = "all"):
         elif p.get("source") == "bountyhub_bounty" and p["status"] == "submitted" and rev != "CLOSED":
             akey = f"bh_claim:{p['bounty_id']}"
             if akey not in dismissed:
+                fixed_bh_url = (act_url or "https://www.bountyhub.dev/en/bounties").replace(
+                    "/en/bounty/view?id=", "/en/bounty/view/"
+                )
                 needs_your_click.append(
                     {
                         "action_key": akey,
@@ -1280,9 +1292,9 @@ async def get_state(status: str = "all", source: str = "all"):
                         "urgency": "high",
                         "kind": "CLAIM BOUNTYHUB",
                         "title": f"Link Your Live PR on BountyHub ({p['company']})",
-                        "reason": f"Autopilot already submitted your GitHub PR! Paste your PR link into BountyHub's 'Submit Claim' box once so BountyHub locks the {p['budget_text']} (→ INR) escrow to you.",
+                        "reason": f"Autopilot already submitted your GitHub PR! BountyHub has no public MCP/claim API, so paste your PR URL into 'Submit Claim' once to lock {p['budget_text']} (→ INR) escrow.",
                         "steps": ["Click 'Copy PR URL'", "Click 'Open BountyHub ↗' → Submit Claim", "Paste PR URL & click 'Done ✓'"],
-                        "url": act_url or "https://www.bountyhub.dev/en/bounties",
+                        "url": fixed_bh_url,
                         "cta": "Open BountyHub ↗",
                         "pr_url_copy": p["pr_url"],
                         "inr": p["estimated_inr"],
@@ -1361,73 +1373,90 @@ async def get_state(status: str = "all", source: str = "all"):
                 }
             )
 
-    for lead in [l for l in freelance_leads if l.get("status") == "pitch_ready"][:3]:
-        akey = f"pitch:{lead['id']}"
-        if akey not in dismissed:
-            email = str(lead.get("contact_email") or "").strip()
-            subj = str(lead.get("pitch_subject") or f"Working prototype for {lead.get('company')}")
-            pitch_txt = str(lead.get("pitch_text") or "")
-            pub_demo = str(lead.get("public_demo_url") or "").strip()
-            preview_url = pub_demo or (f"/p/{lead['public_slug']}" if lead.get("public_slug") else (f"/api/freelance/{lead['id']}/demo" if lead.get("demo_path") else ""))
-            send_href = (
-                build_gmail_compose_url(email, subj, pitch_txt, sender_gmail=outreach_sender, brand_name=brand_name, public_demo_url=pub_demo)
-                if (email and outreach_sender and not outreach_ready)
-                else ("" if email else str(lead.get("url") or ""))
-            )
-            needs_your_click.append(
-                {
-                    "action_key": akey,
-                    "priority": 2,
-                    "urgency": "high",
-                    "kind": "SEND PITCH",
-                    "title": f"Anonymous Studio Pitch ({lead['fit_score']}% fit): {lead['company']} — {lead['title'][:44]}",
-                    "reason": (
-                        f"100% anonymous ({brand_name} — ZERO personal name/GitHub). Ready to send from {outreach_sender} to {email}"
-                        + (f" with live read-only demo ({pub_demo})." if pub_demo else " (preview read-only demo locally or add free Netlify/Cloudflare token for public HTTPS link).")
-                        if outreach_ready
-                        else f"100% anonymous ({brand_name} — ZERO personal name/GitHub). Add a separate outreach mailbox in Engine B to auto-send & track replies!"
-                    ),
-                    "steps": (
-                        ["Click 'Preview as Client ↗'", "Click 'Send Anonymous Mail' (sends via separate SMTP)", "Replies auto-sync via IMAP!"]
-                        if outreach_ready
-                        else ["Click 'Preview as Client ↗'", "Set separate outreach mailbox in Engine B tab (NOT your personal Gmail)", "Then enable 1-click Auto-Send & Reply Tracking"]
-                    ),
-                    "url": send_href,
-                    "cta": "Open Separate Gmail ↗" if send_href and email else ("Open Client Post ↗" if send_href else ""),
-                    "can_smtp_send": bool(outreach_ready and email),
-                    "pitch_copy": pitch_txt,
-                    "demo_url": preview_url,
-                    "inr": float(lead.get("estimated_inr") or 0.0),
-                    "bounty_id": lead["id"],
-                    "lead_id": lead["id"],
-                    "agent_id": "",
-                    "has_kit": False,
-                }
-            )
+    # Only blink individual SEND PITCH cards when separate SMTP outreach mailbox is configured & ready to fire!
+    if outreach_ready:
+        for lead in [l for l in freelance_leads if l.get("status") == "pitch_ready"][:3]:
+            akey = f"pitch:{lead['id']}"
+            if akey not in dismissed:
+                email = str(lead.get("contact_email") or "").strip()
+                pitch_txt = str(lead.get("pitch_text") or "")
+                pub_demo = str(lead.get("public_demo_url") or "").strip()
+                preview_url = pub_demo or (f"/p/{lead['public_slug']}" if lead.get("public_slug") else (f"/api/freelance/{lead['id']}/demo" if lead.get("demo_path") else ""))
+                needs_your_click.append(
+                    {
+                        "action_key": akey,
+                        "priority": 2,
+                        "urgency": "high",
+                        "kind": "SEND PITCH",
+                        "title": f"Anonymous Studio Pitch ({lead['fit_score']}% fit): {lead['company']} — {lead['title'][:44]}",
+                        "reason": (
+                            f"100% anonymous ({brand_name} — ZERO personal name/GitHub). Ready to send from {outreach_sender} to {email}"
+                            + (f" with live read-only demo ({pub_demo})." if pub_demo else ".")
+                        ),
+                        "steps": ["Click 'Preview as Client ↗'", "Click 'Send Anonymous Mail' (sends via separate SMTP)", "Replies auto-sync via IMAP!"],
+                        "url": "" if email else str(lead.get("url") or ""),
+                        "cta": "" if email else "Open Client Post ↗",
+                        "can_smtp_send": bool(email),
+                        "pitch_copy": pitch_txt,
+                        "demo_url": preview_url,
+                        "inr": float(lead.get("estimated_inr") or 0.0),
+                        "bounty_id": lead["id"],
+                        "lead_id": lead["id"],
+                        "agent_id": "",
+                        "has_kit": False,
+                    }
+                )
 
-    # Engine C Blinking Actions: Ship-Ready Digital Micro-Products waiting for 1-time Gumroad/Topmate upload!
-    digital_products = list_digital_products(limit=20)
-    for prod in [p for p in digital_products if p.get("status") == "built"][:2]:
-        akey = f"prod:{prod['id']}"
-        if akey not in dismissed:
-            needs_your_click.append(
-                {
-                    "action_key": akey,
-                    "priority": 3,
-                    "urgency": "high",
-                    "kind": "PUBLISH PRODUCT",
-                    "title": f"Ready to Sell (₹{int(prod['price_inr'])} / ${int(prod['price_usd'])}): {prod['name'][:52]}",
-                    "reason": "Complete offline app, buyer ZIP, Gumroad listing copy & launch posts are ready! Upload ZIP once on Gumroad/Topmate to start earning directly without waiting on maintainers.",
-                    "steps": ["Click '1. Download ZIP'", "Click '2. Copy Listing'", "Click 'Upload on Gumroad ↗' & click 'Done ✓'"],
-                    "url": "https://gumroad.com/products/new",
-                    "cta": "Upload on Gumroad ↗",
-                    "product_id": prod["id"],
-                    "inr": float(prod.get("price_inr") or 299.0),
-                    "bounty_id": prod["id"],
-                    "agent_id": "",
-                    "has_kit": False,
-                }
-            )
+    # Engine C Blinking Actions: Fully automated via Gumroad MCP when connected (zero manual ZIP upload!)
+    digital_products = list_digital_products(limit=30)
+    gumroad_state = get_cached_gumroad_state()
+    gumroad_connected = bool(gumroad_state.get("connected"))
+    unpublished_prods = [p for p in digital_products if p.get("status") == "built"]
+    if gumroad_connected:
+        if unpublished_prods:
+            akey = f"gumroad_mcp_pub:{len(unpublished_prods)}"
+            if akey not in dismissed:
+                needs_your_click.append(
+                    {
+                        "action_key": akey,
+                        "priority": 2,
+                        "urgency": "high",
+                        "kind": "GUMROAD MCP",
+                        "title": f"Publish {len(unpublished_prods)} Ready Product(s) LIVE via Gumroad MCP",
+                        "reason": "Gumroad MCP already created drafts & attached clean offline buyer files — zero ZIP download or manual Gumroad upload needed!",
+                        "steps": ["Click 'Publish All Live via MCP ✓' once — all products go LIVE immediately (USD → INR bank payout)!"],
+                        "url": "",
+                        "cta": "",
+                        "mcp_publish_all": True,
+                        "unpublished_count": len(unpublished_prods),
+                        "inr": sum(float(p.get("price_inr") or 299.0) for p in unpublished_prods),
+                        "bounty_id": "",
+                        "agent_id": "",
+                        "has_kit": False,
+                    }
+                )
+    else:
+        for prod in unpublished_prods[:2]:
+            akey = f"prod:{prod['id']}"
+            if akey not in dismissed:
+                needs_your_click.append(
+                    {
+                        "action_key": akey,
+                        "priority": 3,
+                        "urgency": "high",
+                        "kind": "PUBLISH PRODUCT",
+                        "title": f"Ready to Sell (₹{int(prod['price_inr'])} / ${int(prod['price_usd'])}): {prod['name'][:52]}",
+                        "reason": "Connect Gumroad MCP in Engine C for 1-click auto-publish, OR upload this ZIP manually once.",
+                        "steps": ["Click '1. Download ZIP'", "Click '2. Copy Listing'", "Click 'Upload on Gumroad ↗' & click 'Done ✓'"],
+                        "url": "https://gumroad.com/products/new",
+                        "cta": "Upload on Gumroad ↗",
+                        "product_id": prod["id"],
+                        "inr": float(prod.get("price_inr") or 299.0),
+                        "bounty_id": prod["id"],
+                        "agent_id": "",
+                        "has_kit": False,
+                    }
+                )
 
     needs_your_click.sort(key=lambda x: (int(x.get("priority", 9)), -float(x.get("inr") or 0.0)))
 
@@ -1447,6 +1476,7 @@ async def get_state(status: str = "all", source: str = "all"):
             "code_only_mode": orch.code_only_mode,
             "escrow_only_mode": orch.escrow_only_mode,
             "outreach_auto_send_enabled": orch.outreach_auto_send_enabled,
+            "auto_publish_gumroad_mcp": orch.auto_publish_gumroad_mcp,
             "daily_pr_cap": orch.daily_pr_cap,
             "unlimited_mode": orch.daily_pr_cap == 0,
             "daily_prs_submitted": count_daily_actions("auto_pr_submit"),
@@ -1475,7 +1505,7 @@ async def get_state(status: str = "all", source: str = "all"):
         "freelance_leads": freelance_leads,
         "outreach_stats": outreach_stats,
         "digital_products": digital_products,
-        "gumroad": get_cached_gumroad_state(),
+        "gumroad": gumroad_state,
         "needs_your_click": needs_your_click[:14],
         "earnings_pipeline": {
             "verified_onchain_live_inr": float(wallet.get("total_onchain_inr") or 0.0),
@@ -1796,6 +1826,11 @@ async def update_autopilot_config(payload: AutopilotConfigUpdate):
             ok_mail, _ = is_outreach_mailbox_ready()
             if ok_mail:
                 asyncio.create_task(auto_send_ready_outreach(max_count=2))
+    if payload.auto_publish_gumroad_mcp is not None:
+        orch.auto_publish_gumroad_mcp = payload.auto_publish_gumroad_mcp
+        set_autopilot_setting("auto_publish_gumroad_mcp", "1" if payload.auto_publish_gumroad_mcp else "0")
+        if orch.auto_publish_gumroad_mcp and get_runtime_config().get("gumroad_access_token"):
+            asyncio.create_task(publish_all_ready_on_gumroad())
     if payload.daily_pr_cap is not None:
         orch.daily_pr_cap = max(0, min(200, int(payload.daily_pr_cap)))
         set_autopilot_setting("daily_pr_cap", str(orch.daily_pr_cap))
@@ -1818,6 +1853,7 @@ async def update_autopilot_config(payload: AutopilotConfigUpdate):
         "code_only_mode": orch.code_only_mode,
         "escrow_only_mode": orch.escrow_only_mode,
         "outreach_auto_send_enabled": orch.outreach_auto_send_enabled,
+        "auto_publish_gumroad_mcp": orch.auto_publish_gumroad_mcp,
         "daily_pr_cap": orch.daily_pr_cap,
         "min_auto_pr_score": orch.min_auto_pr_score,
     }
@@ -2532,7 +2568,11 @@ async def gumroad_publish_all_ready():
 @app.post("/api/products/productize-batch")
 async def products_productize_batch(max_count: int = Query(default=3, ge=1, le=5)):
     try:
-        return await auto_productize_best_demos(max_count=max_count, push_gumroad_draft=True)
+        return await auto_productize_best_demos(
+            max_count=max_count,
+            push_gumroad_draft=True,
+            auto_publish=orch.auto_publish_gumroad_mcp,
+        )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
 
@@ -2542,7 +2582,11 @@ async def products_productize_single_lead(lead_id: str):
     if not LEAD_ID_RE.fullmatch(lead_id):
         raise HTTPException(status_code=400, detail="Invalid lead ID format")
     try:
-        return await productize_lead_demo(lead_id, push_gumroad_draft=True)
+        return await productize_lead_demo(
+            lead_id,
+            push_gumroad_draft=True,
+            auto_publish=orch.auto_publish_gumroad_mcp,
+        )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
 

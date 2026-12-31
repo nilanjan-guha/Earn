@@ -315,6 +315,14 @@ def init_db() -> None:
             if col not in fl_cols:
                 conn.execute(f"ALTER TABLE freelance_leads ADD COLUMN {col} {ddl}")
 
+        # Repair legacy BountyHub query-param URLs (/en/bounty/view?id=X -> /en/bounty/view/X)
+        conn.execute(
+            "UPDATE jobs SET action_url = REPLACE(action_url, '/en/bounty/view?id=', '/en/bounty/view/') WHERE action_url LIKE '%/en/bounty/view?id=%'"
+        )
+        conn.execute(
+            "UPDATE jobs SET description = REPLACE(description, '/en/bounty/view?id=', '/en/bounty/view/') WHERE description LIKE '%/en/bounty/view?id=%'"
+        )
+
 
 def purge_non_bounty_jobs() -> int:
     with get_conn() as conn:

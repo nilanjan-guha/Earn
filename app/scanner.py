@@ -957,7 +957,7 @@ async def _fetch_bountyhub_bounties(client: httpx.AsyncClient, skills: list[str]
             seen_urls.add(html_url)
 
             bh_id = str(it.get("id") or "").strip()
-            bh_claim_url = f"https://www.bountyhub.dev/en/bounty/view?id={bh_id}" if bh_id else "https://www.bountyhub.dev/en/bounties"
+            bh_claim_url = f"https://www.bountyhub.dev/en/bounty/view/{bh_id}" if bh_id else "https://www.bountyhub.dev/en/bounties"
             lang = str(it.get("language") or "").strip()
             raw_body = strip_html(str(it.get("body") or "") + "\n" + str(it.get("additionalDescription") or ""), 2400)
             reward_str = f"${usd_amt:g} USD"

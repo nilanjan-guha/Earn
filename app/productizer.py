@@ -31,8 +31,10 @@ from app.demo_publisher import find_personal_identity_leaks, scrub_personal_iden
 from app.gumroad_mcp import (
     DEFAULT_GUMROAD_MCP_URL,
     GumroadMCPClient,
+    _attach_html_or_text_file_via_mcp,
     _extract_list_from_payload,
     _find_tool_name,
+    _pick_gumroad_category,
     attach_files_and_publish_via_mcp,
     sync_gumroad_store,
     validate_gumroad_mcp_url,
@@ -181,6 +183,7 @@ async def _upload_complete_draft_to_gumroad(
             "name": prod["name"][:110],
             "price_cents": price_cents,
             "currency": "usd",
+            "category": _pick_gumroad_category(prod["name"], str(prod.get("tagline") or "")),
             "summary": str(prod.get("tagline") or "100% offline lifetime software tool — zero subscription.")[:180],
             "description": description_md[:3200],
             "tags": clean_tags or ["developer-tools", "offline", "productivity", "web-app"],
@@ -195,32 +198,19 @@ async def _upload_complete_draft_to_gumroad(
         if not gid:
             return {"uploaded": False, "reason": "Gumroad did not return new draft product id"}
 
-        # Immediately attach buyer HTML app + Quick Start Guide via MCP add_file!
+        # Immediately attach buyer HTML app (via private S3 ingest) + Quick Start Guide via MCP add_file!
         attached: list[str] = []
         t_add = _find_tool_name(tools, ("add_file",))
         if t_add:
             slug_file = f"{str(prod.get('slug') or 'tool').replace('-', '_')}.html"
-            await mcp.call_tool(
-                client,
-                t_add,
-                {
-                    "id": gid,
-                    "content": app_html_path.read_text(encoding="utf-8"),
-                    "filename": slug_file,
-                    "display_name": f"{prod['name'].split('—')[0].strip()} (Offline App)",
-                },
+            disp_html = f"{prod['name'].split('—')[0].strip()} (Offline App).html"
+            await _attach_html_or_text_file_via_mcp(
+                mcp, client, gid, t_add, slug_file, disp_html, app_html_path.read_text(encoding="utf-8")
             )
             attached.append(slug_file)
             if readme_path.is_file():
-                await mcp.call_tool(
-                    client,
-                    t_add,
-                    {
-                        "id": gid,
-                        "content": readme_path.read_text(encoding="utf-8"),
-                        "filename": "README_Quick_Start.txt",
-                        "display_name": "Quick Start Guide",
-                    },
+                await _attach_html_or_text_file_via_mcp(
+                    mcp, client, gid, t_add, "README_Quick_Start.txt", "Quick Start Guide.txt", readme_path.read_text(encoding="utf-8")
                 )
                 attached.append("README_Quick_Start.txt")
 
@@ -246,7 +236,11 @@ async def _upload_complete_draft_to_gumroad(
     return {"uploaded": True, "gumroad_id": gid, "url": url, "attached_files": attached}
 
 
-async def productize_lead_demo(lead_id: str, push_gumroad_draft: bool = True) -> dict[str, Any]:
+async def productize_lead_demo(
+    lead_id: str,
+    push_gumroad_draft: bool = True,
+    auto_publish: bool = False,
+) -> dict[str, Any]:
     """
     Transform a built interactive Client Gig demo into a white-label, verified, sellable commercial product
     in Engine C (`digital_products`) AND optionally upload as a file-attached Gumroad Draft via MCP!
@@ -361,6 +355,12 @@ async def productize_lead_demo(lead_id: str, push_gumroad_draft: bool = True) ->
             gumroad_info = await _upload_complete_draft_to_gumroad(saved, app_file, readme_file, desc_md, tags)
             if gumroad_info.get("url"):
                 saved = update_digital_product(prod_id, {"store_url": str(gumroad_info["url"])}) or saved
+            if auto_publish and gumroad_info.get("uploaded"):
+                pub_res = await attach_files_and_publish_via_mcp(prod_id, gumroad_product_id=str(gumroad_info.get("gumroad_id") or ""))
+                gumroad_info["published"] = bool(pub_res.get("published"))
+                if pub_res.get("live_url"):
+                    gumroad_info["url"] = pub_res["live_url"]
+                    saved = update_digital_product(prod_id, {"status": "published", "store_url": str(pub_res["live_url"])}) or saved
         except Exception as exc:
             gumroad_info = {"uploaded": False, "error": redact_secrets(str(exc)[:160])}
 
@@ -368,14 +368,22 @@ async def productize_lead_demo(lead_id: str, push_gumroad_draft: bool = True) ->
     record_daily_action("auto_productize", prod_id, prod_name[:50])
     log_event(
         f"Productized demo into commercial app '{prod_name[:48]}' (${int(price_usd)} / ₹{int(price_inr)})"
-        + (" + uploaded complete Gumroad draft with files!" if gumroad_info.get("uploaded") else "!"),
+        + (
+            " + AUTO-PUBLISHED LIVE on Gumroad via MCP!"
+            if gumroad_info.get("published")
+            else (" + uploaded complete Gumroad draft with files!" if gumroad_info.get("uploaded") else "!")
+        ),
         level="success",
         source="products",
     )
     return {"product": saved, "gumroad": gumroad_info}
 
 
-async def auto_productize_best_demos(max_count: int = 3, push_gumroad_draft: bool = True) -> dict[str, Any]:
+async def auto_productize_best_demos(
+    max_count: int = 3,
+    push_gumroad_draft: bool = True,
+    auto_publish: bool = False,
+) -> dict[str, Any]:
     """
     Autonomously convert the top verified interactive demos (>= 14 KB) into clean white-label
     commercial micro-products AND upload complete file-attached Gumroad drafts via MCP (safe cap: max 3/day).
@@ -410,7 +418,7 @@ async def auto_productize_best_demos(max_count: int = 3, push_gumroad_draft: boo
         if len(created_items) >= remaining:
             break
         try:
-            res = await productize_lead_demo(ld["id"], push_gumroad_draft=push_gumroad_draft)
+            res = await productize_lead_demo(ld["id"], push_gumroad_draft=push_gumroad_draft, auto_publish=auto_publish)
             created_items.append(res["product"])
         except Exception as exc:
             errors.append(f"{ld['company']}: {redact_secrets(str(exc)[:100])}")
@@ -424,14 +432,33 @@ async def auto_productize_best_demos(max_count: int = 3, push_gumroad_draft: boo
 
 
 async def publish_all_ready_on_gumroad() -> dict[str, Any]:
-    """User-confirmed 1-click Publish All Ready Products LIVE on Gumroad via MCP (attaches files + publishes!)."""
-    ready = [p for p in list_digital_products(limit=30) if p.get("status") == "built"]
+    """
+    Publish EVERY unpublished product LIVE on Gumroad via MCP (attaches files + sets tags + publishes!).
+    Syncs live Gumroad state first so even drafts previously marked 'published' locally get published cleanly!
+    """
+    live_gr = await sync_gumroad_store()
+    live_by_perm: dict[str, dict[str, Any]] = {}
+    for gp in live_gr.get("products") or []:
+        perm = str(gp.get("permalink") or "").strip().lower()
+        if perm:
+            live_by_perm[perm] = gp
+
+    ready: list[tuple[dict[str, Any], str]] = []
+    for p in list_digital_products(limit=30):
+        surl = str(p.get("store_url") or "").strip().rstrip("/")
+        perm = surl.rsplit("/l/", 1)[-1].lower() if "/l/" in surl else ""
+        gp = live_by_perm.get(perm)
+        if gp and gp.get("published"):
+            continue
+        if p.get("status") == "built" or (gp and not gp.get("published")):
+            ready.append((p, str((gp or {}).get("id") or "")))
+
     published: list[dict[str, Any]] = []
     errors: list[str] = []
-    for p in ready:
+    for p, gid in ready:
         try:
-            res = await attach_files_and_publish_via_mcp(p["id"])
-            published.append({"id": p["id"], "name": p["name"], "live_url": res.get("live_url", "")})
+            res = await attach_files_and_publish_via_mcp(p["id"], gumroad_product_id=gid)
+            published.append({"id": p["id"], "name": p["name"], "live_url": res.get("live_url", "") or p.get("store_url", "")})
         except Exception as exc:
             errors.append(f"{p['name'][:32]}: {redact_secrets(str(exc)[:120])}")
     return {"published_count": len(published), "published": published, "errors": errors}
