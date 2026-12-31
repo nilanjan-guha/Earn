@@ -89,6 +89,14 @@ def get_cached_gumroad_state() -> dict[str, Any]:
     return snap
 
 
+def _safe_json(resp: httpx.Response) -> dict[str, Any]:
+    try:
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def _parse_mcp_response_payload(resp: httpx.Response) -> dict[str, Any]:
     """Parse Streamable-HTTP MCP response (supports both application/json and text/event-stream SSE)."""
     ct = (resp.headers.get("content-type") or "").lower()
@@ -176,7 +184,7 @@ async def start_gumroad_oauth() -> dict[str, Any]:
             rr = await client.post(reg_endpoint, json=reg_payload, headers={"Accept": "application/json"})
             if rr.status_code not in {200, 201}:
                 raise RuntimeError(f"Gumroad OAuth client registration failed (HTTP {rr.status_code}): {redact_secrets(rr.text[:220])}")
-            rdata = rr.json()
+            rdata = _safe_json(rr)
             client_id = str(rdata.get("client_id") or "").strip()
             client_secret = str(rdata.get("client_secret") or "").strip()
             if not client_id:
@@ -246,7 +254,7 @@ async def complete_gumroad_oauth(code: str, state: str) -> dict[str, Any]:
         )
         if tr.status_code >= 400:
             raise RuntimeError(f"Gumroad token exchange failed (HTTP {tr.status_code}): {redact_secrets(tr.text[:220])}")
-        tdata = tr.json()
+        tdata = _safe_json(tr)
 
     access_tok = str(tdata.get("access_token") or "").strip()
     refresh_tok = str(tdata.get("refresh_token") or "").strip()
@@ -280,7 +288,7 @@ async def _refresh_gumroad_token() -> bool:
             r = await client.post("https://gumroad.com/muse/v1/oauth2/token", data=form_data, headers={"Accept": "application/json"})
             if r.status_code >= 400:
                 return False
-            d = r.json()
+            d = _safe_json(r)
             new_at = str(d.get("access_token") or "").strip()
             if not new_at:
                 return False

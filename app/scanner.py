@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import html
-import os
 import re
 import time
 import xml.etree.ElementTree as ET
@@ -2010,7 +2009,7 @@ async def run_bounty_scan(
 
         results = await asyncio.gather(*(coro for _, coro in tasks), return_exceptions=True)
 
-        for (name, _), outcome in zip(tasks, results):
+        for (name, _), outcome in zip(tasks, results, strict=False):
             if isinstance(outcome, BaseException):
                 source_stats[name] = {"fetched": 0, "added": 0, "ok": False, "error": str(outcome)[:140]}
                 continue

@@ -857,19 +857,27 @@ function renderEarningsTab() {
     btn.addEventListener("click", async () => {
       const key = btn.dataset.dismissAction || "";
       if (!key) return;
-      localDismissedActions.add(key);
-      render();
-      await api("/api/actions/dismiss", {
-        method: "POST",
-        body: JSON.stringify({
-          action_key: key,
-          bounty_id: btn.dataset.dismissBounty || "",
-          agent_id: btn.dataset.dismissAgent || "",
-          kind: btn.dataset.dismissKind || "",
-        }),
-      });
-      toast("Click confirmed — now tracked live in Progress!");
-      await refresh();
+      busyActions++;
+      try {
+        localDismissedActions.add(key);
+        render();
+        await api("/api/actions/dismiss", {
+          method: "POST",
+          body: JSON.stringify({
+            action_key: key,
+            bounty_id: btn.dataset.dismissBounty || "",
+            agent_id: btn.dataset.dismissAgent || "",
+            kind: btn.dataset.dismissKind || "",
+          }),
+        });
+        toast("Click confirmed — now tracked live in Progress!");
+        await refresh();
+      } catch (err) {
+        localDismissedActions.delete(key);
+        toast(`Error: ${err.message}`, 4500);
+      } finally {
+        busyActions = Math.max(0, busyActions - 1);
+      }
     });
   });
   document.getElementById("btn-setup-l2")?.addEventListener("click", openSettingsModal);
@@ -1111,9 +1119,13 @@ function renderGumroadMcpPanel() {
   document.getElementById("btn-gumroad-sync")?.addEventListener("click", syncGumroadNow);
   document.getElementById("btn-gumroad-disconnect")?.addEventListener("click", async () => {
     if (!confirm("Disconnect Gumroad MCP from this local workspace?")) return;
-    await api("/api/gumroad/disconnect", { method: "POST" });
-    toast("Gumroad disconnected");
-    await refresh();
+    try {
+      await api("/api/gumroad/disconnect", { method: "POST" });
+      toast("Gumroad disconnected");
+      await refresh();
+    } catch (err) {
+      toast(`Disconnect error: ${err.message}`, 4500);
+    }
   });
 }
 
@@ -1362,9 +1374,13 @@ function renderSourcesAndModelsTab() {
       : `<div class="muted-text">Add any public HTTPS RSS/Atom bounty feed above to scan it automatically.</div>`;
     feedsBox.querySelectorAll("[data-del-feed]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        await api(`/api/feeds/${encodeURIComponent(btn.dataset.delFeed || "")}`, { method: "DELETE" });
-        toast("Feed removed");
-        await refresh();
+        try {
+          await api(`/api/feeds/${encodeURIComponent(btn.dataset.delFeed || "")}`, { method: "DELETE" });
+          toast("Feed removed");
+          await refresh();
+        } catch (err) {
+          toast(`Feed delete error: ${err.message}`);
+        }
       });
     });
   }
@@ -2139,10 +2155,14 @@ function render() {
 
   feed.querySelectorAll("[data-copy-tweet-ag]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      const agId = btn.dataset.copyTweetAg || "";
-      const idx = Number(btn.dataset.copyTweetIdx || 0);
-      const list = xThreadCache.get(agId) || [];
-      if (list[idx]) await copyText(list[idx], `Tweet ${idx + 1}/${list.length}`);
+      try {
+        const agId = btn.dataset.copyTweetAg || "";
+        const idx = Number(btn.dataset.copyTweetIdx || 0);
+        const list = xThreadCache.get(agId) || [];
+        if (list[idx]) await copyText(list[idx], `Tweet ${idx + 1}/${list.length}`);
+      } catch (err) {
+        toast(`Copy error: ${err.message}`);
+      }
     });
   });
 
@@ -2719,18 +2739,22 @@ document.getElementById("btn-notify-toggle")?.addEventListener("click", async (e
   if (!("Notification" in window)) {
     return toast("Browser notifications not supported here.");
   }
-  if (!desktopAlertsEnabled) {
-    const perm = await Notification.requestPermission();
-    if (perm !== "granted") return toast("Notification permission denied by browser.");
-    desktopAlertsEnabled = true;
-    btn.classList.add("active-toggle");
-    btn.textContent = "🔔 Alerts ON";
-    toast("Desktop popup alerts ON — you'll be pinged whenever 1 click is needed!");
-  } else {
-    desktopAlertsEnabled = false;
-    btn.classList.remove("active-toggle");
-    btn.textContent = "🔔 Alerts";
-    toast("Desktop alerts OFF");
+  try {
+    if (!desktopAlertsEnabled) {
+      const perm = await Notification.requestPermission();
+      if (perm !== "granted") return toast("Notification permission denied by browser.");
+      desktopAlertsEnabled = true;
+      btn.classList.add("active-toggle");
+      btn.textContent = "🔔 Alerts ON";
+      toast("Desktop popup alerts ON — you'll be pinged whenever 1 click is needed!");
+    } else {
+      desktopAlertsEnabled = false;
+      btn.classList.remove("active-toggle");
+      btn.textContent = "🔔 Alerts";
+      toast("Desktop alerts OFF");
+    }
+  } catch (err) {
+    toast(`Alerts error: ${err.message}`);
   }
 });
 document.getElementById("btn-close-settings")?.addEventListener("click", () => {

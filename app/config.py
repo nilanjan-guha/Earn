@@ -171,25 +171,26 @@ _REDACT_PATTERNS = re.compile(
     r"(?:sk-or-v1-[A-Za-z0-9_\-]{12,}|ak_[A-Za-z0-9_\-]{12,}|cfut_[A-Za-z0-9_\-]{12,}"
     r"|sk_[A-Za-z0-9_\-]{16,}|AQ\.Ab8[A-Za-z0-9_\-]{16,}|AIza[0-9A-Za-z_\-]{20,}"
     r"|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|freellmapi-[A-Za-z0-9]{16,}"
+    r"|Bearer\s+[A-Za-z0-9._\-]{16,}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----)"
 )
 
 
 def redact_secrets(text: str) -> str:
-    """Mask known API key patterns and live .env secret values before logging or returning errors."""
+    """Mask known API key patterns, Bearer headers, and live .env / env secret values before logging or returning errors."""
     if not text:
         return ""
     out = _REDACT_PATTERNS.sub("[REDACTED]", str(text))
-    env = reload_env()
+    file_env = dotenv_values(ENV_PATH) if ENV_PATH.exists() else {}
     for k in (
         "ABLITERATION_API_KEY", "GEMINI_API_KEY", "GEMINI_API_KEY_BACKUP", "OPENROUTER_API_KEY",
         "CLOUDFLARE_API_TOKEN", "FREELLMAPI_API_KEY", "DEVTO_API_KEY", "HEXBRAIN_API_KEY",
         "MUAPI_API_KEY", "TELEGRAM_API_HASH", "GITHUB_TOKEN", "GH_TOKEN",
         "GUMROAD_ACCESS_TOKEN", "GUMROAD_REFRESH_TOKEN", "GUMROAD_CLIENT_SECRET",
     ):
-        val = (env.get(k) or os.getenv(k) or "").strip()
-        if val and len(val) >= 12 and val in out:
-            out = out.replace(val, "[REDACTED]")
+        for val in ((file_env.get(k) or "").strip(), (os.getenv(k) or "").strip()):
+            if val and len(val) >= 12 and val in out:
+                out = out.replace(val, "[REDACTED]")
     return out
 
 

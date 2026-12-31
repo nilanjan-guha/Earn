@@ -3121,8 +3121,8 @@ async def auto_maintain_open_pr(agent_id: str, pr_url: str) -> dict[str, Any]:
         prompt = (
             f"Address maintainer review feedback / failing CI checks on open PR #{pr_num} ({owner}/{repo}).\n"
             f"Bounty: {bounty.get('title', '')}\n\n"
-            f"<untrusted_feedback>\n" + "\n".join(feedback_lines[:10]) + "\n</untrusted_feedback>\n\n"
-            f"<current_pr_files>\n" + "\n\n".join(snippets) + "\n</current_pr_files>\n\n"
+            "<untrusted_feedback>\n" + "\n".join(feedback_lines[:10]) + "\n</untrusted_feedback>\n\n"
+            "<current_pr_files>\n" + "\n\n".join(snippets) + "\n</current_pr_files>\n\n"
             "Produce ONLY minimal, surgical fixes using ===REPLACE: path=== ... ===WITH=== ... ===END_REPLACE=== "
             "(or ===FILE: path=== ONLY for small/new files). Never leak secrets or drop existing functionality."
         )

@@ -9,9 +9,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from urllib.parse import quote
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -659,6 +658,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             source="shield",
         )
     log_event(f"Autopilot Engine ready — {orch.resume_summary}", level="success", source="system")
+    if get_runtime_config().get("gumroad_access_token"):
+        asyncio.create_task(sync_gumroad_store())
     orch._task = asyncio.create_task(_background_scout_loop())
     orch._solver_task = asyncio.create_task(_continuous_solver_loop())
     try:
@@ -671,6 +672,13 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Earn Multi-Agent Bounty Factory", lifespan=lifespan)
+
+
+@app.exception_handler(Exception)
+async def global_safe_exception_handler(_request: Request, exc: Exception):
+    """Never leak raw tracebacks or .env secrets in unexpected 500 error responses."""
+    safe_msg = redact_secrets(f"{type(exc).__name__}: {str(exc)[:220]}")
+    return JSONResponse(status_code=500, content={"detail": safe_msg})
 
 
 ALLOWED_LOCAL_ORIGINS = {"http://127.0.0.1:8000", "http://localhost:8000"}
@@ -889,7 +897,21 @@ async def index():
 
 @app.get("/api/health")
 async def health():
-    return {"ok": True, "time": utc_now()}
+    db_ok = True
+    prods_n = 0
+    try:
+        prods_n = len(list_digital_products(limit=20))
+    except Exception:
+        db_ok = False
+    return {
+        "ok": db_ok,
+        "time": utc_now(),
+        "db_ok": db_ok,
+        "escrow_only_mode": orch.escrow_only_mode,
+        "code_only_mode": orch.code_only_mode,
+        "products_ready": prods_n,
+        "gumroad_connected": bool(get_runtime_config().get("gumroad_access_token")),
+    }
 
 
 @app.post("/api/server/shutdown")
@@ -1517,8 +1539,14 @@ async def tracker_sync():
         sync_upstream_bounty_statuses(max_checks=10),
         fetch_wallet_tracker(force=True),
     )
+    gr = None
+    if get_runtime_config().get("gumroad_access_token"):
+        try:
+            gr = await sync_gumroad_store()
+        except Exception:
+            gr = get_cached_gumroad_state()
     await asyncio.to_thread(_backfill_bounty_currencies)
-    return {"upstream": res, "wallet": wallet, "prices": prices}
+    return {"upstream": res, "wallet": wallet, "prices": prices, "gumroad": gr}
 
 
 @app.get("/api/models")

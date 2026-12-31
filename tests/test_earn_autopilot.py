@@ -1038,6 +1038,125 @@ def test_gumroad_mcp_oauth_security_and_indiabill_sale_readiness(tmp_path: Path,
         assert "escHtml(" in app_body and "safeCsvCell(" in app_body and "renderToCanvas" in app_body
 
 
+def test_production_readiness_pkce_oauth_draft_and_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from urllib.parse import parse_qs, urlparse
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_prod_ready.db")
+    db.init_db()
+    from app import gumroad_mcp, products
+    from app.main import app
+
+    # 1. SQLite WAL + busy_timeout production safety verified
+    with db.get_conn() as conn:
+        jm = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
+        bt = int(conn.execute("PRAGMA busy_timeout;").fetchone()[0])
+    assert jm == "wal" and bt >= 10000
+
+    # 2. Full OAuth 2.0 PKCE S256 start -> callback -> single-use state replay rejection
+    saved_env: dict[str, str] = {}
+
+    def _fake_update_env(upd: dict[str, str]):
+        saved_env.update(upd)
+        return {}
+
+    class _OAuthResp:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = __import__("json").dumps(payload)
+            self.headers = {"content-type": "application/json"}
+        def json(self):
+            return self._payload
+
+    class _OAuthClient:
+        def __init__(self, *a, **kw): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def get(self, url, **kw):
+            if "oauth-protected-resource" in url:
+                return _OAuthResp(200, {"authorization_servers": ["https://gumroad.com"]})
+            if "oauth-authorization-server" in url:
+                return _OAuthResp(200, {
+                    "authorization_endpoint": "https://gumroad.com/muse/v1/oauth2/authorize",
+                    "token_endpoint": "https://gumroad.com/muse/v1/oauth2/token",
+                    "registration_endpoint": "https://gumroad.com/muse/v1/oauth2/register",
+                })
+            return _OAuthResp(200, {})
+        async def post(self, url, json=None, data=None, **kw):
+            if url.endswith("/register"):
+                return _OAuthResp(201, {"client_id": "cid_test_pkce"})
+            if url.endswith("/token"):
+                assert (data or {}).get("code_verifier")
+                return _OAuthResp(200, {"access_token": "tok_live_pkce_123456", "refresh_token": "rtok_live_123456"})
+            m = (json or {}).get("method")
+            if m == "initialize":
+                return _OAuthResp(200, {"jsonrpc": "2.0", "id": 1, "result": {"serverInfo": {"name": "Gumroad MCP"}}})
+            if m == "tools/list":
+                return _OAuthResp(200, {"jsonrpc": "2.0", "id": 2, "result": {"tools": [
+                    {"name": "create_product", "description": "Create draft", "inputSchema": {"properties": {"name": {}, "description": {}, "price": {}}}}
+                ]}})
+            if m == "tools/call":
+                return _OAuthResp(200, {"jsonrpc": "2.0", "id": 3, "result": {"structuredContent": {"id": "draft_99", "published": False}}})
+            return _OAuthResp(200, {})
+
+    cfg_stub = {
+        "gumroad_mcp_url": "https://gumroad.com/antigravity/v1/mcp",
+        "gumroad_client_id": "",
+        "gumroad_client_secret": "",
+        "gumroad_access_token": "",
+        "gumroad_refresh_token": "",
+    }
+    products.ensure_default_products()
+    with (
+        patch("app.gumroad_mcp.get_runtime_config", side_effect=lambda: {**cfg_stub, "gumroad_access_token": saved_env.get("GUMROAD_ACCESS_TOKEN", "")}),
+        patch("app.gumroad_mcp.update_env_values", side_effect=_fake_update_env),
+        patch("app.gumroad_mcp.httpx.AsyncClient", _OAuthClient),
+    ):
+        started = asyncio.run(gumroad_mcp.start_gumroad_oauth())
+        qs = parse_qs(urlparse(started["authorize_url"]).query)
+        assert qs["code_challenge_method"] == ["S256"]
+        assert qs["client_id"] == ["cid_test_pkce"]
+        st_tok = qs["state"][0]
+
+        done = asyncio.run(gumroad_mcp.complete_gumroad_oauth("auth_code_ok", st_tok))
+        assert done["connected"] is True
+        assert saved_env["GUMROAD_ACCESS_TOKEN"] == "tok_live_pkce_123456"
+
+        # Replaying the exact same state MUST raise ValueError (CSRF / replay protection!)
+        with pytest.raises(ValueError):
+            asyncio.run(gumroad_mcp.complete_gumroad_oauth("auth_code_ok", st_tok))
+
+        # MCP Draft Creation works cleanly
+        draft_res = asyncio.run(gumroad_mcp.push_product_draft_via_mcp("prod_indiabill_pro"))
+        assert draft_res["created"] is True
+        assert draft_res["tool"] == "create_product"
+
+    # 3. Smoke-verify every core production route & security headers
+    client = TestClient(app)
+    r_health = client.get("/api/health")
+    assert r_health.status_code == 200
+    hdata = r_health.json()
+    assert hdata["ok"] is True and hdata["db_ok"] is True and hdata["products_ready"] >= 1
+
+    for route in (
+        "/",
+        "/static/app.js",
+        "/static/styles.css",
+        "/api/state",
+        "/api/products",
+        "/api/products/prod_indiabill_pro/preview",
+        "/api/products/prod_indiabill_pro/zip",
+        "/api/products/prod_indiabill_pro/listing",
+        "/api/products/prod_indiabill_pro/launch-posts",
+    ):
+        resp = client.get(route)
+        assert resp.status_code == 200, f"Route {route} failed with {resp.status_code}"
+        assert resp.headers.get("x-frame-options") == "DENY"
+        assert resp.headers.get("x-content-type-options") == "nosniff"
+        assert "camera=()" in resp.headers.get("permissions-policy", "")
+        assert resp.headers.get("content-security-policy")
+
+
+
 
 
 
