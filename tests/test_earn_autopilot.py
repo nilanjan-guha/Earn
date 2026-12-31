@@ -901,20 +901,22 @@ def test_zero_footprint_and_security_hardening(tmp_path: Path, monkeypatch: pyte
     assert client.get("/api/freelance/bad..id/demo").status_code == 400
     assert client.get("/api/products/bad..id/zip").status_code == 400
 
-    # 6. 1-Click Pre-Filled Gmail Web Compose URL (authuser + To + Subject + Body)
+    # 6. Anonymous Outreach Gmail Compose strictly uses separate mailbox + public demo link (NEVER personal Gmail or GitHub!)
     gurl = freelance.build_gmail_compose_url(
         "founder@startup.io",
         "Quick prototype for Startup",
         "Built a small working demo for your Postgres RLS setup.",
-        sender_gmail="nilanjanguha8@gmail.com",
-        payee_name="Nilanjan Guha",
+        sender_gmail="studio.outreach@example.com",
+        brand_name="DevCraft Studio",
+        public_demo_url="https://devcraft-demos.netlify.app/d_abc1234567.html",
     )
     assert gurl.startswith("https://mail.google.com/mail/?")
-    assert "authuser=nilanjanguha8%40gmail.com" in gurl
+    assert "authuser=studio.outreach%40example.com" in gurl
     assert "view=cm" in gurl and "fs=1" in gurl
     assert "to=founder%40startup.io" in gurl
-    assert "su=Quick+prototype+for+Startup" in gurl
-    assert "body=" in gurl and "github.com" in gurl
+    assert "devcraft-demos.netlify.app" in gurl
+    assert "github.com" not in gurl.lower()
+    assert "nilanjan" not in gurl.lower()
 
 
 def test_gumroad_mcp_oauth_security_and_indiabill_sale_readiness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -1154,6 +1156,135 @@ def test_production_readiness_pkce_oauth_draft_and_routes(tmp_path: Path, monkey
         assert resp.headers.get("x-content-type-options") == "nosniff"
         assert "camera=()" in resp.headers.get("permissions-policy", "")
         assert resp.headers.get("content-security-policy")
+
+
+def test_anonymous_outreach_privacy_shield_readonly_demo_smtp_and_imap_reply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_anon_outreach.db")
+    db.init_db()
+    from app import demo_publisher, freelance, outreach_mailer
+    from app.main import app
+
+    monkeypatch.setattr(demo_publisher, "PUBLIC_DEMOS_DIR", tmp_path / "public_demos")
+    demo_publisher.PUBLIC_DEMOS_DIR.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(freelance, "DEMOS_DIR", tmp_path / "demos")
+    freelance.DEMOS_DIR.mkdir(parents=True, exist_ok=True)
+
+    cfg = {
+        "user_payee_name": "Nilanjan Guha",
+        "user_gmail_address": "nilanjanguha8@gmail.com",
+        "user_upi_id": "test@okicici",
+        "outreach_brand_name": "DevCraft Studio",
+        "outreach_from_email": "ops@devcraftstudio.dev",
+        "outreach_smtp_host": "smtp.example.com",
+        "outreach_smtp_port": 587,
+        "outreach_smtp_user": "ops@devcraftstudio.dev",
+        "outreach_smtp_pass": "super_secret_app_pass_1234",
+        "outreach_imap_host": "imap.example.com",
+        "outreach_imap_port": 993,
+        "outreach_imap_user": "ops@devcraftstudio.dev",
+        "outreach_imap_pass": "super_secret_app_pass_1234",
+        "outreach_daily_email_cap": 5,
+        "netlify_auth_token": "",
+        "cloudflare_pages_token": "",
+        "cloudflare_pages_project": "",
+        "demo_public_base_url": "",
+    }
+
+    # 1. Privacy shield strictly blocks using personal Gmail as outreach sender
+    bad_cfg = {**cfg, "outreach_from_email": "nilanjanguha8@gmail.com"}
+    ok_bad, reason_bad = outreach_mailer.is_outreach_mailbox_ready(bad_cfg)
+    assert ok_bad is False and "personal Gmail" in reason_bad
+
+    # 2. Identity scrubber removes personal name, email, and GitHub URL from text & read-only HTML demo
+    leaky_html = (
+        "<!DOCTYPE html><html><body><h1>Demo by Nilanjan Guha</h1>"
+        "<p>See https://github.com/nilanjan-guha or mail nilanjanguha8@gmail.com</p>"
+        "<script src='https://evil.cdn/x.js'></script></body></html>"
+    )
+    slug = "d_0123456789"
+    ro_path = demo_publisher.save_readonly_demo_file(slug, leaky_html, "Client Showcase", cfg=cfg)
+    ro_txt = ro_path.read_text(encoding="utf-8")
+    assert "READ-ONLY PREVIEW" in ro_txt
+    assert "DevCraft Studio" in ro_txt
+    assert demo_publisher.find_personal_identity_leaks(ro_txt, cfg=cfg) == []
+    assert "evil.cdn" not in ro_txt
+
+    # /p/<slug> serves locked-down opaque sandboxed read-only preview
+    client = TestClient(app)
+    with patch("app.main.PUBLIC_DEMOS_DIR", demo_publisher.PUBLIC_DEMOS_DIR):
+        r_pub = client.get(f"/p/{slug}")
+    assert r_pub.status_code == 200
+    csp = r_pub.headers.get("content-security-policy", "")
+    assert "sandbox allow-scripts" in csp and "connect-src 'none'" in csp
+
+    # 3. Anonymous SMTP send + duplicate block + IMAP reply sync + blinking CLIENT REPLIED card
+    lead = freelance.add_manual_client_lead(
+        title="Build Postgres RLS Dashboard",
+        description="Need an async backend specialist.",
+        company="AcmeLabs",
+        contact_email="founder@acmelabs.io",
+        budget_text="$1,500",
+    )
+    db.update_freelance_lead(
+        lead["id"],
+        {
+            "status": "pitch_ready",
+            "pitch_subject": "Interactive RLS prototype for AcmeLabs",
+            "pitch_text": "We built a read-only prototype demonstrating multi-tenant RLS isolation for your flow.",
+            "public_slug": slug,
+            "public_demo_url": f"https://devcraft-demos.netlify.app/{slug}.html",
+        },
+    )
+
+    sent_payloads: list[tuple] = []
+
+    def _fake_smtp(host, port, user, pwd, from_name, from_email, to_email, subj, body):
+        sent_payloads.append((from_name, from_email, to_email, subj, body))
+        return "<msg-test-001@devcraftstudio.dev>"
+
+    with (
+        patch("app.outreach_mailer.get_runtime_config", return_value=cfg),
+        patch("app.outreach_mailer._send_smtp_sync", side_effect=_fake_smtp),
+    ):
+        res1 = asyncio.run(outreach_mailer.send_outreach_email(lead["id"]))
+        res2 = asyncio.run(outreach_mailer.send_outreach_email(lead["id"]))  # Duplicate blocked!
+
+    assert res1["sent"] is True
+    assert res2["sent"] is False
+    assert len(sent_payloads) == 1
+    fname, femail, temail, ssubj, sbody = sent_payloads[0]
+    assert fname == "DevCraft Studio"
+    assert femail == "ops@devcraftstudio.dev"
+    assert temail == "founder@acmelabs.io"
+    assert f"https://devcraft-demos.netlify.app/{slug}.html" in sbody
+    assert demo_publisher.find_personal_identity_leaks(f"{ssubj}\n{sbody}", cfg=cfg) == []
+
+    # 4. Simulated IMAP client reply matches sent lead & surfaces CLIENT REPLIED + exact stats
+    fake_inbox = [
+        {
+            "from": "founder@acmelabs.io",
+            "subject": "Re: Interactive RLS prototype for AcmeLabs",
+            "in_reply_to": "<msg-test-001@devcraftstudio.dev>",
+            "references": "<msg-test-001@devcraftstudio.dev>",
+            "date": "Thu, 31 Dec 2026 19:40:00 +0000",
+            "body": "Love the read-only demo! Can we hop on a quick call tomorrow?",
+        }
+    ]
+    with (
+        patch("app.outreach_mailer.get_runtime_config", return_value=cfg),
+        patch("app.outreach_mailer._fetch_imap_messages_sync", return_value=fake_inbox),
+    ):
+        rep_res = asyncio.run(outreach_mailer.sync_outreach_replies())
+
+    assert rep_res["checked"] is True and rep_res["new_replies"] == 1
+    stats = db.get_outreach_stats()
+    assert stats["mails_sent"] == 1 and stats["total_replies"] == 1 and stats["leads_replied"] == 1
+
+    st = client.get("/api/state").json()
+    assert st["outreach_stats"]["mails_sent"] == 1
+    assert st["outreach_stats"]["total_replies"] == 1
+    assert any(a["kind"] == "CLIENT REPLIED" for a in st["needs_your_click"])
+
 
 
 

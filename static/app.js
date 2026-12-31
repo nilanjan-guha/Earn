@@ -5,6 +5,7 @@ let toastTimer = null;
 let activeView = "solved";
 let activeSource = "all";
 let activeTab = "earnings";
+let activeEngineMode = "all";
 let activeLogFilter = "all";
 let bountyQuery = "";
 let logQuery = "";
@@ -113,6 +114,7 @@ function safeUrl(raw) {
   if (s.startsWith("https://") || s.startsWith("http://")) return s;
   if (s.startsWith("mailto:") && /^mailto:[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}(?:\?subject=[^<>"]+)?$/.test(s)) return s;
   if (s.startsWith("/api/") && /^\/api\/[a-zA-Z0-9._\/\-]+$/.test(s)) return s;
+  if (s.startsWith("/p/") && /^\/p\/d_[a-f0-9]{8,16}$/.test(s)) return s;
   return "";
 }
 
@@ -418,8 +420,9 @@ function renderHumanActionCenter(actions, scanner) {
               </div>
               <div class="action-group">
                 ${a.pr_url_copy ? `<button type="button" class="btn sm primary" data-copy-raw="${esc(a.pr_url_copy)}" data-copy-lbl="PR URL">1. Copy PR URL</button>` : ""}
-                ${a.pitch_copy ? `<button type="button" class="btn sm primary" data-copy-raw="${esc(a.pitch_copy)}" data-copy-lbl="Client Pitch">1. Copy Pitch</button>` : ""}
-                ${a.demo_url ? `<a class="btn sm" href="${esc(a.demo_url)}" target="_blank" rel="noopener noreferrer">2. Demo ↗</a>` : ""}
+                ${a.pitch_copy ? `<button type="button" class="btn sm primary" data-copy-raw="${esc(a.pitch_copy)}" data-copy-lbl="Anonymous Pitch">1. Copy Pitch</button>` : ""}
+                ${a.demo_url ? `<a class="btn sm" href="${esc(a.demo_url)}" target="_blank" rel="noopener noreferrer">Preview as Client ↗</a>` : ""}
+                ${a.can_smtp_send && a.lead_id ? `<button type="button" class="btn sm btn-blink emerald" data-smtp-send="${esc(a.lead_id)}">Send Anonymous Mail</button>` : ""}
                 ${a.product_id ? `<a class="btn sm primary" href="/api/products/${esc(a.product_id)}/zip" target="_blank" rel="noopener noreferrer">1. ZIP</a>` : ""}
                 ${a.product_id ? `<button type="button" class="btn sm" data-copy-prod-listing="${esc(a.product_id)}">2. Copy Listing</button>` : ""}
                 ${a.has_kit && a.agent_id ? `<button type="button" class="btn sm primary" data-copy-kit="${esc(a.agent_id)}">1. Copy Kit</button>` : ""}
@@ -436,6 +439,25 @@ function renderHumanActionCenter(actions, scanner) {
 
   el.querySelectorAll("[data-copy-raw]").forEach((btn) => {
     btn.addEventListener("click", () => copyText(btn.dataset.copyRaw || "", btn.dataset.copyLbl || "URL"));
+  });
+
+  el.querySelectorAll("[data-smtp-send]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      busyActions++;
+      btn.disabled = true;
+      btn.textContent = "Sending...";
+      try {
+        const res = await api(`/api/outreach/send/${encodeURIComponent(btn.dataset.smtpSend || "")}`, { method: "POST" });
+        toast(res.sent ? `Anonymous email SENT from ${res.from} to ${res.to}!` : (res.reason || "Skipped"), 5000);
+        await refresh();
+      } catch (err) {
+        toast(`Send error: ${err.message}`, 5500);
+        btn.disabled = false;
+        btn.textContent = "Send Anonymous Mail";
+      } finally {
+        busyActions = Math.max(0, busyActions - 1);
+      }
+    });
   });
 
   el.querySelectorAll("[data-copy-prod-listing]").forEach((btn) => {
@@ -491,6 +513,24 @@ function renderHumanActionCenter(actions, scanner) {
   });
 }
 
+function setEngineMode(mode) {
+  activeEngineMode = mode || "all";
+  document.querySelectorAll(".engine-tab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.engineMode === activeEngineMode);
+  });
+  const ws = document.querySelector(".workspace");
+  const ov = document.getElementById("engines-overview");
+  const stats = document.querySelector(".stats-bar");
+  const focusIntel = ["b", "c", "logs"].includes(activeEngineMode);
+  ws?.classList.toggle("focus-intel", focusIntel);
+  ov?.classList.toggle("hidden", activeEngineMode !== "all");
+  stats?.classList.toggle("hidden", activeEngineMode === "b" || activeEngineMode === "logs");
+  if (activeEngineMode === "a") switchTab("earnings");
+  else if (activeEngineMode === "b") switchTab("gigs");
+  else if (activeEngineMode === "c") switchTab("products");
+  else if (activeEngineMode === "logs") switchTab("logs");
+}
+
 function switchTab(tabName) {
   activeTab = tabName || "earnings";
   document.querySelectorAll(".tab-btn").forEach((b) => {
@@ -527,6 +567,12 @@ function renderEnginesOverview() {
     ? `<span class="pill green">GUMROAD MCP LIVE · ${gr.total_sales_count || 0} SALES</span>`
     : `<span class="pill amber">${prods.length} BUILT · CONNECT GUMROAD</span>`;
 
+  const os = state.outreach_stats || {};
+  const navSent = document.getElementById("nav-sent-count");
+  const navRep = document.getElementById("nav-reply-count");
+  if (navSent) navSent.textContent = String(os.mails_sent || 0);
+  if (navRep) navRep.textContent = String(os.total_replies || 0);
+
   el.innerHTML = `
     <div class="engine-card ${sc.solving_batch || sc.scanning ? "active-glow" : ""}">
       <div class="engine-top">
@@ -537,23 +583,23 @@ function renderEnginesOverview() {
         <strong>${prs.length}</strong> live open PRs · <strong>${fmtInr(ep.active_prs_pipeline_inr || 0)}</strong> active pipeline · Auto-PRs today: <strong>${sc.daily_prs_submitted || 0}/${fmtCap(sc.daily_pr_cap)}</strong>
       </div>
       <div class="engine-actions">
-        <button type="button" class="btn xs primary" data-ov-tab="earnings">View PRs &amp; Tracker</button>
+        <button type="button" class="btn xs primary" data-ov-mode="a">Open Engine A</button>
         <button type="button" class="btn xs" data-ov-tab="failed">Failed (${(state.failed_diagnostics || []).filter((x) => x.can_auto_heal).length})</button>
         <button type="button" class="btn xs emerald" data-ov-act="solve">Solve Next</button>
       </div>
     </div>
 
-    <div class="engine-card ${readyLeads > 0 ? "active-glow" : ""}">
+    <div class="engine-card ${readyLeads > 0 || (os.total_replies || 0) > 0 ? "active-glow" : ""}">
       <div class="engine-top">
-        <span>Engine B · Client Gigs &amp; Live Demos</span>
-        <span class="pill ${readyLeads > 0 ? "amber" : "blue"}">${readyLeads} READY TO SEND</span>
+        <span>Engine B · Anonymous Outreach &amp; Demos</span>
+        <span class="pill ${(os.total_replies || 0) > 0 ? "green" : readyLeads > 0 ? "amber" : "blue"}">${os.mails_sent || 0} SENT · ${os.total_replies || 0} REPLIES</span>
       </div>
       <div class="engine-stats">
-        <strong>${leads.length}</strong> India-eligible dev leads · <strong>${emailLeads}</strong> direct founder emails · 1-click Gmail Compose + live HTML demo
+        Persona: <strong>${esc(state.config?.outreach_brand_name || "DevCraft Studio")}</strong> (Zero Personal Info) · <strong>${os.public_demos_live || 0}</strong> public CDN demos · <strong>${readyLeads}</strong> ready
       </div>
       <div class="engine-actions">
-        <button type="button" class="btn xs primary" data-ov-tab="gigs">Open Client Gigs (${leads.length})</button>
-        <button type="button" class="btn xs" data-ov-act="scan-gigs">Scan Gigs</button>
+        <button type="button" class="btn xs primary" data-ov-mode="b">Open Engine B</button>
+        <button type="button" class="btn xs violet" data-ov-act="sync-replies">Check Replies</button>
         <button type="button" class="btn xs emerald" data-ov-act="add-gig">+ Paste Brief</button>
       </div>
     </div>
@@ -567,7 +613,7 @@ function renderEnginesOverview() {
         <strong>${esc(flagship ? flagship.name.split("—")[0].trim() : "Product Studio")}</strong> · Gumroad MCP: <strong>${gr.connected ? `${(gr.mcp_tools || []).length} tools · ${fmtInr(gr.total_revenue_inr || 0)}` : "Click Connect"}</strong> · Local sales: <strong>${prodSales}</strong> (${fmtInr(prodRev)})
       </div>
       <div class="engine-actions">
-        <button type="button" class="btn xs primary" data-ov-tab="products">Products &amp; Gumroad</button>
+        <button type="button" class="btn xs primary" data-ov-mode="c">Open Engine C</button>
         ${!gr.connected ? `<button type="button" class="btn xs btn-blink emerald" data-ov-act="connect-gumroad">Connect Gumroad ↗</button>` : `<button type="button" class="btn xs emerald" data-ov-act="sync-gumroad">Sync Gumroad</button>`}
         ${flagship ? `<a class="btn xs" href="/api/products/${esc(flagship.id)}/preview" target="_blank" rel="noopener noreferrer">Preview ↗</a>` : ""}
         ${flagship ? `<a class="btn xs" href="/api/products/${esc(flagship.id)}/zip" target="_blank" rel="noopener noreferrer">ZIP</a>` : ""}
@@ -583,12 +629,16 @@ function renderEnginesOverview() {
   el.querySelectorAll("[data-ov-tab]").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.ovTab || "earnings"));
   });
+  el.querySelectorAll("[data-ov-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => setEngineMode(btn.dataset.ovMode || "all"));
+  });
   el.querySelectorAll("[data-ov-act]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const act = btn.dataset.ovAct;
       if (act === "solve") document.getElementById("btn-next-batch")?.click();
-      else if (act === "scan-gigs") { switchTab("gigs"); document.getElementById("btn-scan-gigs")?.click(); }
-      else if (act === "add-gig") { switchTab("gigs"); document.getElementById("add-gig-form")?.classList.remove("hidden"); document.getElementById("gig-title")?.focus(); }
+      else if (act === "scan-gigs") { setEngineMode("b"); document.getElementById("btn-scan-gigs")?.click(); }
+      else if (act === "sync-replies") { setEngineMode("b"); document.getElementById("btn-sync-replies")?.click(); }
+      else if (act === "add-gig") { setEngineMode("b"); document.getElementById("add-gig-form")?.classList.remove("hidden"); document.getElementById("gig-title")?.focus(); }
       else if (act === "connect-gumroad") { startGumroadOAuthFlow(); }
       else if (act === "sync-gumroad") { syncGumroadNow(); }
     });
@@ -902,18 +952,26 @@ function renderEarningsTab() {
   }
 }
 
-function buildGmailComposeUrl(toEmail, subject, bodyText) {
+function buildGmailComposeUrl(toEmail, subject, bodyText, publicDemoUrl) {
   const to = String(toEmail || "").trim();
   if (!to || !to.includes("@")) return "";
   const cfg = state?.config || {};
-  const sender = String(cfg.user_gmail_address || "").trim();
-  const payee = String(cfg.user_payee_name || "Nilanjan Guha").trim();
+  const sender = String(cfg.outreach_from_email || "").trim();
+  const personal = String(cfg.user_gmail_address || "").trim().toLowerCase();
+  const brand = String(cfg.outreach_brand_name || "DevCraft Studio").trim();
   let body = String(bodyText || "").trim();
-  if (body && !body.toLowerCase().includes("github.com/nilanjan-guha")) {
-    body += `\n\nBest,\n${payee}\nGitHub: https://github.com/nilanjan-guha`;
+  const pub = String(publicDemoUrl || "").trim();
+  if (pub.startsWith("https://") && !body.includes(pub)) {
+    body += `\n\nInteractive read-only preview: ${pub}`;
+  }
+  if (body && !body.toLowerCase().includes(brand.toLowerCase())) {
+    body += `\n\nBest,\n${brand}`;
   }
   const params = new URLSearchParams();
-  if (sender && sender.includes("@")) params.set("authuser", sender);
+  // Strictly NEVER use personal Gmail for anonymous outreach!
+  if (sender && sender.includes("@") && sender.toLowerCase() !== personal) {
+    params.set("authuser", sender);
+  }
   params.set("view", "cm");
   params.set("fs", "1");
   params.set("to", to);
@@ -923,48 +981,77 @@ function buildGmailComposeUrl(toEmail, subject, bodyText) {
 }
 
 function renderClientGigsTab() {
+  const dashBox = document.getElementById("outreach-dashboard-box");
   const box = document.getElementById("gigs-box");
   const cntEl = document.getElementById("gigs-count");
   const sumEl = document.getElementById("gigs-summary-line");
   if (!box || !state) return;
   const leads = Array.isArray(state.freelance_leads) ? state.freelance_leads : [];
+  const os = state.outreach_stats || {};
+  const cfg = state.config || {};
+  const sc = state.scanner || {};
   const readyCnt = leads.filter((l) => l.status === "pitch_ready").length;
+  const autoSendBtn = document.getElementById("btn-outreach-autosend");
+  if (autoSendBtn) {
+    autoSendBtn.textContent = sc.outreach_auto_send_enabled ? "Auto-Send: ON" : "Auto-Send: OFF";
+    autoSendBtn.className = sc.outreach_auto_send_enabled ? "btn xs emerald" : "btn xs";
+  }
+  if (dashBox) {
+    dashBox.innerHTML = `
+      <div class="outreach-metrics">
+        <div class="outreach-kpi"><div class="lbl">Mails Sent</div><div class="val">${os.mails_sent || 0} <span style="font-size:11px;color:#94a3b8">(${os.sent_today || 0}/${cfg.outreach_daily_email_cap || 5} today)</span></div></div>
+        <div class="outreach-kpi ${(os.total_replies || 0) > 0 ? "replied" : ""}"><div class="lbl">Replies Received</div><div class="val">${os.total_replies || 0} <span style="font-size:11px;color:#94a3b8">(${os.leads_replied || 0} clients)</span></div></div>
+        <div class="outreach-kpi"><div class="lbl">Read-Only Demos</div><div class="val">${os.demos_built || 0} <span style="font-size:11px;color:#38bdf8">(${os.public_demos_live || 0} public CDN)</span></div></div>
+        <div class="outreach-kpi"><div class="lbl">Separate Mailbox</div><div class="val" style="font-size:12.5px">${cfg.outreach_mailbox_configured ? `<span style="color:#34d399">LIVE ✓</span> ${esc(cfg.outreach_from_email)}` : `<span style="color:#fbbf24">Not Set</span>`}</div></div>
+        <div class="outreach-kpi"><div class="lbl">Anonymous Persona</div><div class="val" style="font-size:12.5px">${esc(cfg.outreach_brand_name || "DevCraft Studio")} · <span style="color:#38bdf8">${esc(cfg.public_demo_provider || "Local Preview")}</span></div></div>
+      </div>
+    `;
+  }
   if (cntEl) cntEl.textContent = String(leads.length);
   if (sumEl) {
-    sumEl.textContent = `${readyCnt} pitch+demo ready · ${leads.length} India-eligible dev leads`;
+    sumEl.textContent = `Privacy Shield ON (Zero Personal Name / Personal Email / GitHub) · ${readyCnt} ready · ${os.mails_sent || 0} sent · ${os.total_replies || 0} replies`;
   }
   if (!leads.length) {
-    box.innerHTML = `<div class="panel muted-text">Click 'Scan Gigs' to pull live global remote/contract dev leads (HN founders, Remotive, RemoteOK, WWR), or '+ Paste Client Brief' to instantly generate a pitch &amp; live working demo!</div>`;
+    box.innerHTML = `<div class="panel muted-text">Click 'Scan Gigs' to pull live global remote/contract dev leads, or '+ Paste Brief' to instantly build an anonymous pitch &amp; read-only interactive demo!</div>`;
     return;
   }
   box.innerHTML = leads
     .map((l) => {
       const hasPitch = Boolean(l.pitch_text);
       const isReady = l.status === "pitch_ready";
+      const isReplied = l.status === "replied" || Number(l.reply_count || 0) > 0;
       const email = String(l.contact_email || "").trim();
-      const sendUrl = email
-        ? buildGmailComposeUrl(email, l.pitch_subject || l.title, l.pitch_text || "")
-        : safeUrl(l.url);
+      const pubUrl = safeUrl(l.public_demo_url);
+      const clientPreviewUrl = pubUrl || (l.public_slug ? `/p/${esc(l.public_slug)}` : (l.demo_path ? `/api/freelance/${esc(l.id)}/demo` : ""));
+      const sepComposeUrl = (email && cfg.outreach_from_email)
+        ? buildGmailComposeUrl(email, l.pitch_subject || l.title, l.pitch_text || "", l.public_demo_url || "")
+        : (!email ? safeUrl(l.url) : "");
       const skills = (Array.isArray(l.skills_matched) ? l.skills_matched : []).slice(0, 5).join(", ");
-      const stCls = l.status === "paid" ? "green" : isReady ? "amber" : l.status === "pitched" ? "violet" : "blue";
+      const stCls = isReplied || l.status === "paid" ? "green" : isReady ? "amber" : l.status === "pitched" ? "violet" : "blue";
       return `
-        <div class="intel-card ${isReady ? "card-needs-human" : ""}">
+        <div class="intel-card ${isReplied ? "has-funds" : isReady ? "card-needs-human" : ""}">
           <div class="intel-title">
             <span>${esc(l.company || l.source)} — ${esc(String(l.title || "").slice(0, 74))}</span>
             <div class="badges">
               <span class="pill green">${l.fit_score}% fit</span>
+              ${pubUrl ? `<span class="pill blue">PUBLIC CDN ✓</span>` : l.demo_path ? `<span class="pill">LOCAL PREVIEW</span>` : ""}
               <span class="pill ${stCls}">${esc(l.status.toUpperCase())}</span>
             </div>
           </div>
-          <div class="intel-detail">${esc(l.budget_text || "")} ${l.estimated_inr > 0 ? `(${fmtInr(l.estimated_inr)})` : ""} · ${esc(skills || l.source)} ${email ? `· Direct Email: ${esc(email)}` : ""}</div>
-          ${hasPitch ? `<div class="lesson-line"><strong>Pre-filled Email Pitch:</strong> ${esc(String(l.pitch_text).slice(0, 220))}</div>` : ""}
+          <div class="intel-detail">${esc(l.budget_text || "")} ${l.estimated_inr >= 500 ? `(${fmtInr(l.estimated_inr)})` : ""} · ${esc(skills || l.source)} ${email ? `· Target: ${esc(email)}` : ""}</div>
+          ${hasPitch && !l.sent_at ? `<div class="lesson-line"><strong>Anonymous Draft (${esc(cfg.outreach_brand_name || "DevCraft Studio")}):</strong> ${esc(String(l.pitch_text).slice(0, 240))}</div>` : ""}
+          ${pubUrl ? `<div class="intel-detail">Public Read-Only Client Link: <a href="${esc(pubUrl)}" target="_blank" rel="noopener noreferrer">${esc(pubUrl)} ↗</a></div>` : ""}
+          ${l.sent_at ? `<div class="sent-box"><strong>✉ SENT (${esc(String(l.sent_at).slice(0, 16))})</strong> from <code>${esc(l.sent_from_email || cfg.outreach_from_email || "separate")}</code> → <code>${esc(email)}</code><br/><em>${esc(l.sent_subject || "")}</em> — ${esc(String(l.sent_body || "").slice(0, 220))}</div>` : ""}
+          ${isReplied ? `<div class="reply-box"><strong>💬 CLIENT REPLY (${l.reply_count || 1}) from ${esc(l.reply_from || email)} (${esc(l.reply_received_at || "")}):</strong><br/>${esc(String(l.reply_snippet || ""))}</div>` : ""}
           <div class="card-actions">
             <span class="repo-tag">${esc(l.demo_summary || l.source)}</span>
             <div class="action-group">
-              ${!hasPitch ? `<button type="button" class="btn xs primary" data-build-pitch="${esc(l.id)}">Build Pitch &amp; Demo</button>` : `<button type="button" class="btn xs primary" data-copy-lead-pitch="${esc(l.id)}">1. Copy Pitch</button>`}
-              ${l.demo_path ? `<a class="btn xs" href="/api/freelance/${esc(l.id)}/demo" target="_blank" rel="noopener noreferrer">2. Live Demo ↗</a>` : ""}
-              ${sendUrl ? `<a class="btn xs ${isReady ? "btn-blink emerald" : ""}" href="${esc(sendUrl)}" target="_blank" rel="noopener noreferrer">${email ? "Send via Gmail ↗" : "Open Gig ↗"}</a>` : ""}
-              ${isReady ? `<button type="button" class="btn xs" data-lead-status="${esc(l.id)}" data-new-st="pitched">Sent &check;</button>` : ""}
+              ${!hasPitch ? `<button type="button" class="btn xs primary" data-build-pitch="${esc(l.id)}">Build Anonymous Demo</button>` : `<button type="button" class="btn xs" data-copy-lead-pitch="${esc(l.id)}">Copy Pitch</button>`}
+              ${clientPreviewUrl ? `<a class="btn xs primary" href="${esc(clientPreviewUrl)}" target="_blank" rel="noopener noreferrer">Preview as Client ↗</a>` : ""}
+              ${l.demo_path && cfg.public_demo_host_configured && !pubUrl ? `<button type="button" class="btn xs" data-pub-demo="${esc(l.id)}">Publish Public Link</button>` : ""}
+              ${email && hasPitch && !l.sent_at && cfg.outreach_mailbox_configured ? `<button type="button" class="btn xs btn-blink emerald" data-send-smtp-lead="${esc(l.id)}">Send Anonymous Mail</button>` : ""}
+              ${sepComposeUrl && !l.sent_at ? `<a class="btn xs ${isReady && !cfg.outreach_mailbox_configured ? "emerald" : ""}" href="${esc(sepComposeUrl)}" target="_blank" rel="noopener noreferrer">${email ? "Separate Gmail ↗" : "Open Gig ↗"}</a>` : ""}
+              ${isReady && !l.sent_at ? `<button type="button" class="btn xs" data-lead-status="${esc(l.id)}" data-new-st="pitched">Mark Sent ✓</button>` : ""}
               ${l.status !== "paid" ? `<button type="button" class="btn xs emerald" data-lead-paid="${esc(l.id)}">Paid ₹</button>` : `<span class="pill green">PAID &check;</span>`}
             </div>
           </div>
@@ -972,6 +1059,44 @@ function renderClientGigsTab() {
       `;
     })
     .join("");
+
+  box.querySelectorAll("[data-send-smtp-lead]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      busyActions++;
+      btn.disabled = true;
+      btn.textContent = "Sending...";
+      try {
+        const res = await api(`/api/outreach/send/${encodeURIComponent(btn.dataset.sendSmtpLead || "")}`, { method: "POST" });
+        toast(res.sent ? `Anonymous email SENT from ${res.from} to ${res.to}!` : (res.reason || "Skipped"), 5000);
+        await refresh();
+      } catch (err) {
+        toast(`Send error: ${err.message}`, 5500);
+        btn.disabled = false;
+        btn.textContent = "Send Anonymous Mail";
+      } finally {
+        busyActions = Math.max(0, busyActions - 1);
+      }
+    });
+  });
+
+  box.querySelectorAll("[data-pub-demo]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      busyActions++;
+      btn.disabled = true;
+      btn.textContent = "Publishing...";
+      try {
+        const res = await api(`/api/outreach/publish-demo/${encodeURIComponent(btn.dataset.pubDemo || "")}`, { method: "POST" });
+        toast(res.public_url ? `Public read-only demo LIVE: ${res.public_url}` : "Configure Netlify or Cloudflare Pages token first", 5000);
+        await refresh();
+      } catch (err) {
+        toast(`Publish error: ${err.message}`, 4500);
+      } finally {
+        busyActions = Math.max(0, busyActions - 1);
+        btn.disabled = false;
+        btn.textContent = "Publish Public Link";
+      }
+    });
+  });
 
   box.querySelectorAll("[data-build-pitch]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -2373,6 +2498,7 @@ async function refresh() {
     const formOpen =
       !document.getElementById("settings-modal")?.classList.contains("hidden") ||
       !document.getElementById("add-gig-form")?.classList.contains("hidden") ||
+      !document.getElementById("outreach-setup-form")?.classList.contains("hidden") ||
       !document.getElementById("new-prod-form")?.classList.contains("hidden");
     if (
       hasRenderedOnce &&
@@ -2433,6 +2559,100 @@ document.querySelectorAll(".filter-pill").forEach((pill) => {
 document.getElementById("source-filter")?.addEventListener("change", (e) => {
   activeSource = String(e.target.value || "all");
   render();
+});
+
+document.querySelectorAll(".engine-tab").forEach((btn) => {
+  btn.addEventListener("click", () => setEngineMode(btn.dataset.engineMode || "all"));
+});
+
+document.getElementById("btn-outreach-autosend")?.addEventListener("click", async () => {
+  try {
+    const next = !state?.scanner?.outreach_auto_send_enabled;
+    await api("/api/autopilot/config", {
+      method: "POST",
+      body: JSON.stringify({ outreach_auto_send_enabled: next }),
+    });
+    toast(next ? "Autonomous Anonymous Outreach Auto-Send ON (uses separate SMTP mailbox only)" : "Outreach Auto-Send OFF (manual confirm)");
+    await refresh();
+  } catch (err) {
+    toast(`Toggle error: ${err.message}`, 4500);
+  }
+});
+
+document.getElementById("btn-sync-replies")?.addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  btn.textContent = "Checking...";
+  try {
+    const res = await api("/api/outreach/sync-replies", { method: "POST" });
+    if (res.checked) {
+      toast(`Checked ${res.messages_scanned || 0} inbox message(s) · ${res.new_replies || 0} new client reply(s)!`, 4500);
+    } else {
+      toast(res.reason || res.error || "Configure separate outreach mailbox first", 5000);
+    }
+    await refresh();
+  } catch (err) {
+    toast(`Reply sync error: ${err.message}`, 4500);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Check Replies";
+  }
+});
+
+document.getElementById("btn-toggle-outreach-setup")?.addEventListener("click", () => {
+  const form = document.getElementById("outreach-setup-form");
+  if (!form) return;
+  const opening = form.classList.contains("hidden");
+  if (opening && state?.config) {
+    const c = state.config;
+    const sv = (id, v) => { const el = document.getElementById(id); if (el) el.value = v ?? ""; };
+    sv("out-brand", c.outreach_brand_name || "DevCraft Studio");
+    sv("out-from", c.outreach_from_email || "");
+    sv("out-smtp-host", c.outreach_smtp_host || "smtp.gmail.com");
+    sv("out-smtp-port", c.outreach_smtp_port || 587);
+    sv("out-imap-host", c.outreach_imap_host || "imap.gmail.com");
+    sv("out-smtp-pass", "");
+    sv("out-daily-cap", c.outreach_daily_email_cap || 5);
+    sv("out-netlify-tok", "");
+    sv("out-cf-tok", "");
+    sv("out-cf-proj", c.cloudflare_pages_project || "");
+  }
+  form.classList.toggle("hidden");
+});
+
+document.getElementById("outreach-setup-form")?.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const v = (id) => String(document.getElementById(id)?.value || "").trim();
+  const fromEmail = v("out-from");
+  if (fromEmail && state?.config?.user_gmail_address && fromEmail.toLowerCase() === state.config.user_gmail_address.toLowerCase()) {
+    return toast("Blocked: Use a DIFFERENT separate outreach email, NOT your personal Gmail!", 5500);
+  }
+  try {
+    await api("/api/settings", {
+      method: "POST",
+      body: JSON.stringify({
+        OUTREACH_BRAND_NAME: v("out-brand") || "DevCraft Studio",
+        OUTREACH_FROM_EMAIL: fromEmail,
+        OUTREACH_SMTP_HOST: v("out-smtp-host") || "smtp.gmail.com",
+        OUTREACH_SMTP_PORT: v("out-smtp-port") || "587",
+        OUTREACH_SMTP_USER: fromEmail,
+        OUTREACH_SMTP_PASS: v("out-smtp-pass"),
+        OUTREACH_IMAP_HOST: v("out-imap-host") || "imap.gmail.com",
+        OUTREACH_IMAP_PORT: "993",
+        OUTREACH_IMAP_USER: fromEmail,
+        OUTREACH_IMAP_PASS: v("out-smtp-pass"),
+        OUTREACH_DAILY_EMAIL_CAP: v("out-daily-cap") || "5",
+        NETLIFY_AUTH_TOKEN: v("out-netlify-tok"),
+        CLOUDFLARE_PAGES_TOKEN: v("out-cf-tok"),
+        CLOUDFLARE_PAGES_PROJECT: v("out-cf-proj"),
+      }),
+    });
+    document.getElementById("outreach-setup-form")?.classList.add("hidden");
+    toast("Anonymous Outreach Mailbox & Public Demo Host saved!");
+    await refresh();
+  } catch (err) {
+    toast(`Save error: ${err.message}`, 5000);
+  }
 });
 
 document.querySelectorAll(".tab-btn").forEach((btn) => {

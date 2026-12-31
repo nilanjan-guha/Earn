@@ -297,6 +297,24 @@ def init_db() -> None:
             if col not in ag_cols:
                 conn.execute(f"ALTER TABLE spawned_agents ADD COLUMN {col} {ddl}")
 
+        fl_cols = {r["name"] for r in conn.execute("PRAGMA table_info(freelance_leads)").fetchall()}
+        for col, ddl in [
+            ("public_slug", "TEXT DEFAULT ''"),
+            ("public_demo_url", "TEXT DEFAULT ''"),
+            ("sent_from_email", "TEXT DEFAULT ''"),
+            ("sent_message_id", "TEXT DEFAULT ''"),
+            ("sent_subject", "TEXT DEFAULT ''"),
+            ("sent_body", "TEXT DEFAULT ''"),
+            ("sent_at", "TEXT DEFAULT ''"),
+            ("reply_count", "INTEGER DEFAULT 0"),
+            ("reply_from", "TEXT DEFAULT ''"),
+            ("reply_subject", "TEXT DEFAULT ''"),
+            ("reply_snippet", "TEXT DEFAULT ''"),
+            ("reply_received_at", "TEXT DEFAULT ''"),
+        ]:
+            if col not in fl_cols:
+                conn.execute(f"ALTER TABLE freelance_leads ADD COLUMN {col} {ddl}")
+
 
 def purge_non_bounty_jobs() -> int:
     with get_conn() as conn:
@@ -1340,6 +1358,7 @@ def list_freelance_leads(status: str = "all", limit: int = 80) -> list[dict[str,
             {where}
             ORDER BY
                 CASE status
+                    WHEN 'replied' THEN 0
                     WHEN 'pitch_ready' THEN 1
                     WHEN 'new' THEN 2
                     WHEN 'pitched' THEN 3
@@ -1362,10 +1381,47 @@ def get_freelance_lead(lead_id: str) -> dict[str, Any] | None:
     return _row_to_lead(row) if row else None
 
 
+def get_freelance_lead_by_slug(slug: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM freelance_leads WHERE public_slug = ?", (slug,)).fetchone()
+    return _row_to_lead(row) if row else None
+
+
+def get_outreach_stats() -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_leads,
+                SUM(CASE WHEN status = 'pitch_ready' THEN 1 ELSE 0 END) AS ready_count,
+                SUM(CASE WHEN COALESCE(demo_path, '') != '' THEN 1 ELSE 0 END) AS demos_built,
+                SUM(CASE WHEN COALESCE(public_demo_url, '') != '' THEN 1 ELSE 0 END) AS public_demos_live,
+                SUM(CASE WHEN COALESCE(sent_at, '') != '' THEN 1 ELSE 0 END) AS mails_sent,
+                SUM(CASE WHEN COALESCE(reply_count, 0) > 0 OR status = 'replied' THEN 1 ELSE 0 END) AS leads_replied,
+                COALESCE(SUM(COALESCE(reply_count, 0)), 0) AS total_replies
+            FROM freelance_leads
+            WHERE status NOT IN ('skipped', 'dismissed')
+            """
+        ).fetchone()
+    return {
+        "total_leads": int(row["total_leads"] or 0),
+        "ready_count": int(row["ready_count"] or 0),
+        "demos_built": int(row["demos_built"] or 0),
+        "public_demos_live": int(row["public_demos_live"] or 0),
+        "mails_sent": int(row["mails_sent"] or 0),
+        "leads_replied": int(row["leads_replied"] or 0),
+        "total_replies": int(row["total_replies"] or 0),
+        "sent_today": count_daily_actions("outreach_email"),
+    }
+
+
 def update_freelance_lead(lead_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
     allowed = {
         "status", "pitch_text", "pitch_subject", "demo_path", "demo_summary",
         "paid_amount_inr", "budget_text", "estimated_inr", "contact_email", "fit_score",
+        "public_slug", "public_demo_url", "sent_from_email", "sent_message_id",
+        "sent_subject", "sent_body", "sent_at", "reply_count", "reply_from",
+        "reply_subject", "reply_snippet", "reply_received_at",
     }
     clean = {k: v for k, v in fields.items() if k in allowed}
     if not clean:

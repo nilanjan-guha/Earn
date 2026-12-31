@@ -436,6 +436,10 @@ def scan_content_for_security_issues(text: str, cfg: dict[str, Any] | None = Non
         "gumroad_access_token",
         "gumroad_refresh_token",
         "gumroad_client_secret",
+        "outreach_smtp_pass",
+        "outreach_imap_pass",
+        "netlify_auth_token",
+        "cloudflare_pages_token",
         "user_upi_id",
     ]
     for k in secret_keys:

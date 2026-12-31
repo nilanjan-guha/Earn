@@ -48,6 +48,22 @@ ALLOWED_ENV_KEYS = {
     "USER_UPI_ID",
     "USER_PAYEE_NAME",
     "USER_GMAIL_ADDRESS",
+    "OUTREACH_BRAND_NAME",
+    "OUTREACH_FROM_EMAIL",
+    "OUTREACH_SMTP_HOST",
+    "OUTREACH_SMTP_PORT",
+    "OUTREACH_SMTP_USER",
+    "OUTREACH_SMTP_PASS",
+    "OUTREACH_IMAP_HOST",
+    "OUTREACH_IMAP_PORT",
+    "OUTREACH_IMAP_USER",
+    "OUTREACH_IMAP_PASS",
+    "OUTREACH_DAILY_EMAIL_CAP",
+    "NETLIFY_AUTH_TOKEN",
+    "NETLIFY_SITE_ID",
+    "CLOUDFLARE_PAGES_TOKEN",
+    "CLOUDFLARE_PAGES_PROJECT",
+    "DEMO_PUBLIC_BASE_URL",
     "GUMROAD_MCP_URL",
     "GUMROAD_ACCESS_TOKEN",
     "GUMROAD_REFRESH_TOKEN",
@@ -187,6 +203,7 @@ def redact_secrets(text: str) -> str:
         "CLOUDFLARE_API_TOKEN", "FREELLMAPI_API_KEY", "DEVTO_API_KEY", "HEXBRAIN_API_KEY",
         "MUAPI_API_KEY", "TELEGRAM_API_HASH", "GITHUB_TOKEN", "GH_TOKEN",
         "GUMROAD_ACCESS_TOKEN", "GUMROAD_REFRESH_TOKEN", "GUMROAD_CLIENT_SECRET",
+        "OUTREACH_SMTP_PASS", "OUTREACH_IMAP_PASS", "NETLIFY_AUTH_TOKEN", "CLOUDFLARE_PAGES_TOKEN",
     ):
         for val in ((file_env.get(k) or "").strip(), (os.getenv(k) or "").strip()):
             if val and len(val) >= 12 and val in out:
@@ -248,6 +265,22 @@ def get_runtime_config() -> dict[str, Any]:
         "user_upi_id": _get("USER_UPI_ID"),
         "user_payee_name": _get("USER_PAYEE_NAME"),
         "user_gmail_address": _get("USER_GMAIL_ADDRESS"),
+        "outreach_brand_name": _get("OUTREACH_BRAND_NAME", "DevCraft Studio") or "DevCraft Studio",
+        "outreach_from_email": _get("OUTREACH_FROM_EMAIL"),
+        "outreach_smtp_host": _get("OUTREACH_SMTP_HOST", "smtp.gmail.com") or "smtp.gmail.com",
+        "outreach_smtp_port": int(_get("OUTREACH_SMTP_PORT", "587") or 587),
+        "outreach_smtp_user": _get("OUTREACH_SMTP_USER") or _get("OUTREACH_FROM_EMAIL"),
+        "outreach_smtp_pass": _get("OUTREACH_SMTP_PASS"),
+        "outreach_imap_host": _get("OUTREACH_IMAP_HOST", "imap.gmail.com") or "imap.gmail.com",
+        "outreach_imap_port": int(_get("OUTREACH_IMAP_PORT", "993") or 993),
+        "outreach_imap_user": _get("OUTREACH_IMAP_USER") or _get("OUTREACH_SMTP_USER") or _get("OUTREACH_FROM_EMAIL"),
+        "outreach_imap_pass": _get("OUTREACH_IMAP_PASS") or _get("OUTREACH_SMTP_PASS"),
+        "outreach_daily_email_cap": max(1, min(30, int(_get("OUTREACH_DAILY_EMAIL_CAP", "5") or 5))),
+        "netlify_auth_token": _get("NETLIFY_AUTH_TOKEN"),
+        "netlify_site_id": _get("NETLIFY_SITE_ID"),
+        "cloudflare_pages_token": _get("CLOUDFLARE_PAGES_TOKEN"),
+        "cloudflare_pages_project": _get("CLOUDFLARE_PAGES_PROJECT"),
+        "demo_public_base_url": _get("DEMO_PUBLIC_BASE_URL").rstrip("/"),
         "gumroad_mcp_url": _get("GUMROAD_MCP_URL", "https://gumroad.com/antigravity/v1/mcp") or "https://gumroad.com/antigravity/v1/mcp",
         "gumroad_access_token": _get("GUMROAD_ACCESS_TOKEN"),
         "gumroad_refresh_token": _get("GUMROAD_REFRESH_TOKEN"),
@@ -306,6 +339,31 @@ def get_public_config() -> dict[str, Any]:
         "user_upi_id": cfg["user_upi_id"],
         "user_payee_name": cfg["user_payee_name"],
         "user_gmail_address": cfg["user_gmail_address"],
+        "outreach_brand_name": cfg["outreach_brand_name"],
+        "outreach_from_email": cfg["outreach_from_email"],
+        "outreach_smtp_host": cfg["outreach_smtp_host"],
+        "outreach_smtp_port": cfg["outreach_smtp_port"],
+        "outreach_imap_host": cfg["outreach_imap_host"],
+        "outreach_imap_port": cfg["outreach_imap_port"],
+        "outreach_daily_email_cap": cfg["outreach_daily_email_cap"],
+        "outreach_mailbox_configured": bool(
+            cfg["outreach_from_email"]
+            and cfg["outreach_smtp_pass"]
+            and cfg["outreach_from_email"].lower() != (cfg["user_gmail_address"] or "").lower()
+        ),
+        "public_demo_host_configured": bool(
+            cfg["netlify_auth_token"]
+            or (cfg["cloudflare_pages_token"] and cfg["cloudflare_pages_project"])
+            or cfg["demo_public_base_url"]
+        ),
+        "public_demo_provider": (
+            "Netlify CDN" if cfg["netlify_auth_token"]
+            else ("Cloudflare Pages" if (cfg["cloudflare_pages_token"] and cfg["cloudflare_pages_project"])
+                  else ("Custom HTTPS" if cfg["demo_public_base_url"] else "Local Preview Only"))
+        ),
+        "demo_public_base_url": cfg["demo_public_base_url"],
+        "netlify_site_id": cfg["netlify_site_id"],
+        "cloudflare_pages_project": cfg["cloudflare_pages_project"],
         "gumroad_mcp_url": cfg["gumroad_mcp_url"],
         "gumroad_connected": bool(cfg["gumroad_access_token"]),
         "gumroad_token_preview": mask_secret(cfg["gumroad_access_token"]),
@@ -346,9 +404,13 @@ def update_env_values(updates: dict[str, str]) -> dict[str, Any]:
             ok, err = validate_upi_id(clean_val)
             if not ok:
                 raise ValueError(err)
-        elif key == "USER_GMAIL_ADDRESS" and clean_val:
+        elif key in {"USER_GMAIL_ADDRESS", "OUTREACH_FROM_EMAIL"} and clean_val:
             if not re.fullmatch(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}", clean_val):
-                raise ValueError("USER_GMAIL_ADDRESS must be a valid email address (e.g. name@gmail.com).")
+                raise ValueError(f"{key} must be a valid email address.")
+        elif key == "DEMO_PUBLIC_BASE_URL" and clean_val:
+            ok, err = is_safe_public_http_url(clean_val, allow_loopback=False)
+            if not ok:
+                raise ValueError(f"{key}: {err}")
         elif key in {"ABLITERATION_API_URL", "ABLITERATION_BASE_URL", "HEXBRAIN_API_URL", "HEXBRAIN_MCP_URL", "GUMROAD_MCP_URL"} and clean_val:
             ok, err = is_safe_public_http_url(clean_val, allow_loopback=False)
             if not ok:

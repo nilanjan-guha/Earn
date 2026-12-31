@@ -59,6 +59,14 @@
 
     <section id="human-action-center" class="action-center calm" aria-label="Manual clicks needed from you"></section>
 
+    <nav id="engine-nav" class="engine-nav" aria-label="Switch dedicated engine workspace">
+      <button type="button" class="engine-tab active" data-engine-mode="all">All Engines</button>
+      <button type="button" class="engine-tab" data-engine-mode="a">Engine A · Bounties &amp; PRs</button>
+      <button type="button" class="engine-tab" data-engine-mode="b">Engine B · Anonymous Outreach (<span id="nav-sent-count">0</span> sent · <span id="nav-reply-count">0</span> replies)</button>
+      <button type="button" class="engine-tab" data-engine-mode="c">Engine C · Products &amp; Gumroad</button>
+      <button type="button" class="engine-tab" data-engine-mode="logs">Logs &amp; AI</button>
+    </nav>
+
     <section class="stats-bar" aria-label="Verified real earnings and pipeline">
       <div class="kpi-card highlight">
         <div class="kpi-label">Verified Real Earned</div>
@@ -175,12 +183,34 @@
         </div>
 
         <div id="panel-gigs" class="intel-body hidden scroll-pane">
+          <div id="outreach-dashboard-box" class="intel-stack"></div>
+          <form id="outreach-setup-form" class="intel-card hidden">
+            <div class="intel-title"><span>Anonymous Outreach Mailbox &amp; Public Read-Only Demo Host (Zero Personal Info)</span></div>
+            <div class="form-grid">
+              <label class="form-field"><span>Anonymous Studio Brand Name (No Personal Name)</span><input id="out-brand" type="text" class="search-input" placeholder="e.g. DevCraft Studio" /></label>
+              <label class="form-field"><span>Separate Outreach Email (NOT your personal Gmail!)</span><input id="out-from" type="email" class="search-input" placeholder="studio.outreach@gmail.com or hello@studio.in" /></label>
+              <label class="form-field"><span>SMTP Host (Sending)</span><input id="out-smtp-host" type="text" class="search-input" placeholder="smtp.gmail.com / smtp.zoho.in" /></label>
+              <label class="form-field"><span>SMTP Port</span><input id="out-smtp-port" type="number" class="search-input" value="587" /></label>
+              <label class="form-field"><span>IMAP Host (Auto Reply Sync)</span><input id="out-imap-host" type="text" class="search-input" placeholder="imap.gmail.com / imap.zoho.in" /></label>
+              <label class="form-field"><span>Mailbox App Password (Stored locally in .env only)</span><input id="out-smtp-pass" type="password" class="search-input" placeholder="16-char App Password (leave blank to keep saved)" /></label>
+              <label class="form-field"><span>Daily Auto-Send Cap</span><input id="out-daily-cap" type="number" min="1" max="30" class="search-input" value="5" /></label>
+              <label class="form-field"><span>Free Public Demo Host: Netlify Token (24/7 Read-Only HTTPS)</span><input id="out-netlify-tok" type="password" class="search-input" placeholder="Optional — publishes live anonymous https://*.netlify.app demos" /></label>
+              <label class="form-field"><span>OR Cloudflare Pages Token (Optional)</span><input id="out-cf-tok" type="password" class="search-input" placeholder="Cloudflare API token with Pages:Edit" /></label>
+              <label class="form-field"><span>Cloudflare Pages Project Name (Optional)</span><input id="out-cf-proj" type="text" class="search-input" placeholder="e.g. devcraft-demos" /></label>
+            </div>
+            <div class="card-actions">
+              <span class="muted-text">Hard Privacy Shield blocks personal name, personal Gmail &amp; GitHub URLs from every email &amp; demo.</span>
+              <button type="submit" id="btn-save-outreach" class="btn xs emerald">Save Outreach Config</button>
+            </div>
+          </form>
           <div class="wallet-top">
-            <span id="gigs-summary-line" class="kpi-sub">Engine B: Live Global Dev Gigs + Auto-Pitch &amp; Live
-              Demo</span>
+            <span id="gigs-summary-line" class="kpi-sub">Engine B: Anonymous Studio Demos + Separate Mailbox Auto-Send &amp; IMAP Reply Tracker</span>
             <div class="action-group">
+              <button id="btn-outreach-autosend" type="button" class="btn xs">Auto-Send: OFF</button>
+              <button id="btn-sync-replies" type="button" class="btn xs violet">Check Replies</button>
+              <button id="btn-toggle-outreach-setup" type="button" class="btn xs amber">Mailbox &amp; Host Setup</button>
               <button id="btn-scan-gigs" type="button" class="btn xs primary">Scan Gigs</button>
-              <button id="btn-toggle-add-gig" type="button" class="btn xs emerald">+ Paste Client Brief</button>
+              <button id="btn-toggle-add-gig" type="button" class="btn xs emerald">+ Paste Brief</button>
             </div>
           </div>
           <form id="add-gig-form" class="intel-card hidden">

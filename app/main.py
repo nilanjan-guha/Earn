@@ -55,9 +55,11 @@ from app.db import (
     get_all_autopilot_settings,
     get_digital_product,
     get_freelance_lead,
+    get_freelance_lead_by_slug,
     get_job,
     get_ledger_summary,
     get_model_leaderboard,
+    get_outreach_stats,
     get_spawned_agent,
     init_db,
     list_custom_feeds,
@@ -87,6 +89,12 @@ from app.db import (
     upsert_discovered_job,
     utc_now,
 )
+from app.demo_publisher import (
+    PUBLIC_DEMOS_DIR,
+    SLUG_RE,
+    publish_demo_publicly,
+    save_readonly_demo_file,
+)
 from app.freelance import (
     DEMOS_DIR,
     add_manual_client_lead,
@@ -102,6 +110,12 @@ from app.gumroad_mcp import (
     push_product_draft_via_mcp,
     start_gumroad_oauth,
     sync_gumroad_store,
+)
+from app.outreach_mailer import (
+    auto_send_ready_outreach,
+    is_outreach_mailbox_ready,
+    send_outreach_email,
+    sync_outreach_replies,
 )
 from app.products import (
     ensure_default_products,
@@ -144,6 +158,7 @@ class OrchestratorState:
         self.auto_claim_comment_enabled: bool = True  # Auto /try & /attempt on eligible escrowed GitHub issues + merged PR payout claims
         self.code_only_mode: bool = True  # Strictly autonomous coding bounties (BountyHub/Opire/GitHub PRs) — ZERO registration hackathons!
         self.escrow_only_mode: bool = True  # Engine A: focus solving/Auto-PR strictly on verified escrowed bounties (Opire/BountyHub/LEGIT_ESCROWED)
+        self.outreach_auto_send_enabled: bool = False  # Engine B: autonomous anonymous sending via separate SMTP mailbox (user-toggleable)
         self.daily_pr_cap: int = 0  # 0 = UNLIMITED (no daily limit when running!)
         self.min_auto_pr_score: int = 85
         self.auto_spawned_count: int = 0
@@ -184,6 +199,7 @@ class OrchestratorState:
         self.auto_claim_comment_enabled = _b("auto_claim_comment_enabled", True)
         self.code_only_mode = _b("code_only_mode", True)
         self.escrow_only_mode = _b("escrow_only_mode", True)
+        self.outreach_auto_send_enabled = _b("outreach_auto_send_enabled", False)
         self.daily_pr_cap = _i("daily_pr_cap", 0, 0, 200)
         self.min_auto_pr_score = _i("min_auto_pr_score", 85, 70, 98)
         self.last_scan_at = str(saved.get("last_scan_at") or "")
@@ -528,10 +544,15 @@ async def _trigger_bounty_scan(sources: list[str] | None = None) -> dict[str, An
         await reaudit_critic_offline_agents(max_count=2)
         upstream_res = await sync_upstream_bounty_statuses(max_checks=15)
         await _autonomous_post_sync_actions(upstream_res)
-        # Engine B: Auto-scan live freelance/client gigs & build pitches + interactive demos autonomously!
+        # Engine B: Auto-scan live freelance/client gigs, build anonymous demos, sync IMAP replies & optionally auto-send!
         try:
             await scan_freelance_leads()
             await auto_prepare_top_leads(max_count=1)
+            ok_mail, _ = is_outreach_mailbox_ready()
+            if ok_mail:
+                await sync_outreach_replies()
+                if orch.outreach_auto_send_enabled:
+                    await auto_send_ready_outreach(max_count=2)
         except Exception as fexc:
             log_event(f"Client Gig Scout note: {fexc}", level="info", source="freelance")
         # Engine C: Auto-sync connected Gumroad Antigravity MCP store & verified sales -> ledger!
@@ -705,8 +726,8 @@ async def security_and_cache_middleware(request: Request, call_next):
     response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
 
     path = request.url.path
-    if path.endswith("/demo"):
-        # Untrusted AI-built client demos run in an opaque sandboxed origin with ZERO local API or outbound network access!
+    if path.endswith("/demo") or path.startswith("/p/"):
+        # Untrusted AI-built client demos & public read-only previews run in an opaque sandboxed origin with ZERO local API or network access!
         response.headers["Content-Security-Policy"] = (
             "sandbox allow-scripts allow-forms allow-modals; default-src 'none'; "
             "img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
@@ -761,6 +782,22 @@ class SettingsUpdate(BaseModel):
     USER_UPI_ID: str | None = None
     USER_PAYEE_NAME: str | None = None
     USER_GMAIL_ADDRESS: str | None = None
+    OUTREACH_BRAND_NAME: str | None = None
+    OUTREACH_FROM_EMAIL: str | None = None
+    OUTREACH_SMTP_HOST: str | None = None
+    OUTREACH_SMTP_PORT: str | None = None
+    OUTREACH_SMTP_USER: str | None = None
+    OUTREACH_SMTP_PASS: str | None = None
+    OUTREACH_IMAP_HOST: str | None = None
+    OUTREACH_IMAP_PORT: str | None = None
+    OUTREACH_IMAP_USER: str | None = None
+    OUTREACH_IMAP_PASS: str | None = None
+    OUTREACH_DAILY_EMAIL_CAP: str | None = None
+    NETLIFY_AUTH_TOKEN: str | None = None
+    NETLIFY_SITE_ID: str | None = None
+    CLOUDFLARE_PAGES_TOKEN: str | None = None
+    CLOUDFLARE_PAGES_PROJECT: str | None = None
+    DEMO_PUBLIC_BASE_URL: str | None = None
     GUMROAD_MCP_URL: str | None = None
     GUMROAD_ACCESS_TOKEN: str | None = None
     USD_PAYOUT_RAIL: str | None = None
@@ -791,6 +828,7 @@ class AutopilotConfigUpdate(BaseModel):
     auto_claim_comment_enabled: bool | None = None
     code_only_mode: bool | None = None
     escrow_only_mode: bool | None = None
+    outreach_auto_send_enabled: bool | None = None
     daily_pr_cap: int | None = None
     min_auto_pr_score: int | None = None
 
@@ -1285,20 +1323,48 @@ async def get_state(status: str = "all", source: str = "all"):
                         }
                     )
 
-    # Engine B Blinking Actions: Client Gigs with Pitch + Live Demo ready for 1-click Gmail Send!
+    # Engine B Blinking Actions: Client Replies (Priority 1!) + Ready Anonymous Studio Demos!
     freelance_leads = list_freelance_leads(status="all", limit=60)
-    sender_gmail = str(cfg.get("user_gmail_address") or "").strip()
-    payee_name = str(cfg.get("user_payee_name") or "Nilanjan Guha").strip()
+    outreach_stats = get_outreach_stats()
+    outreach_ready, _ = is_outreach_mailbox_ready()
+    brand_name = str(cfg.get("outreach_brand_name") or "DevCraft Studio").strip()
+    outreach_sender = str(cfg.get("outreach_from_email") or "").strip()
+
+    for rlead in [l for l in freelance_leads if l.get("status") == "replied"][:4]:
+        akey = f"reply:{rlead['id']}:{int(rlead.get('reply_count') or 1)}"
+        if akey not in dismissed:
+            needs_your_click.append(
+                {
+                    "action_key": akey,
+                    "priority": 1,
+                    "urgency": "critical",
+                    "kind": "CLIENT REPLIED",
+                    "title": f"Client Reply from {rlead['company']} ({rlead.get('reply_from') or rlead.get('contact_email')})",
+                    "reason": f"Reply received ({rlead.get('reply_received_at') or 'recent'}): \"{str(rlead.get('reply_snippet') or '')[:180]}\"",
+                    "steps": ["Open Engine B -> Outreach tab to read full reply", "Respond from your separate outreach mailbox", "Click 'Done ✓' when handled"],
+                    "url": f"https://mail.google.com/mail/?authuser={outreach_sender}" if outreach_sender else "",
+                    "cta": "Open Outreach Inbox ↗" if outreach_sender else "",
+                    "demo_url": str(rlead.get("public_demo_url") or (f"/p/{rlead['public_slug']}" if rlead.get("public_slug") else "")),
+                    "inr": float(rlead.get("estimated_inr") or 0.0),
+                    "bounty_id": rlead["id"],
+                    "lead_id": rlead["id"],
+                    "agent_id": "",
+                    "has_kit": False,
+                }
+            )
+
     for lead in [l for l in freelance_leads if l.get("status") == "pitch_ready"][:3]:
         akey = f"pitch:{lead['id']}"
         if akey not in dismissed:
             email = str(lead.get("contact_email") or "").strip()
-            subj = str(lead.get("pitch_subject") or f"Quick prototype for {lead.get('company')}")
+            subj = str(lead.get("pitch_subject") or f"Working prototype for {lead.get('company')}")
             pitch_txt = str(lead.get("pitch_text") or "")
+            pub_demo = str(lead.get("public_demo_url") or "").strip()
+            preview_url = pub_demo or (f"/p/{lead['public_slug']}" if lead.get("public_slug") else (f"/api/freelance/{lead['id']}/demo" if lead.get("demo_path") else ""))
             send_href = (
-                build_gmail_compose_url(email, subj, pitch_txt, sender_gmail=sender_gmail, payee_name=payee_name)
-                if email
-                else str(lead.get("url") or "")
+                build_gmail_compose_url(email, subj, pitch_txt, sender_gmail=outreach_sender, brand_name=brand_name, public_demo_url=pub_demo)
+                if (email and outreach_sender and not outreach_ready)
+                else ("" if email else str(lead.get("url") or ""))
             )
             needs_your_click.append(
                 {
@@ -1306,23 +1372,26 @@ async def get_state(status: str = "all", source: str = "all"):
                     "priority": 2,
                     "urgency": "high",
                     "kind": "SEND PITCH",
-                    "title": f"Client Gig Ready ({lead['fit_score']}% fit): {lead['company']} — {lead['title'][:46]}",
+                    "title": f"Anonymous Studio Pitch ({lead['fit_score']}% fit): {lead['company']} — {lead['title'][:44]}",
                     "reason": (
-                        f"Your email to {email} is 100% pre-filled in Gmail ({sender_gmail or 'your Gmail'}) with Subject + 4-line pitch + working demo ready. Just click Send!"
-                        if email
-                        else f"4-line human pitch & working demo ready ({lead.get('budget_text', '')}). Copy pitch & apply once!"
+                        f"100% anonymous ({brand_name} — ZERO personal name/GitHub). Ready to send from {outreach_sender} to {email}"
+                        + (f" with live read-only demo ({pub_demo})." if pub_demo else " (preview read-only demo locally or add free Netlify/Cloudflare token for public HTTPS link).")
+                        if outreach_ready
+                        else f"100% anonymous ({brand_name} — ZERO personal name/GitHub). Add a separate outreach mailbox in Engine B to auto-send & track replies!"
                     ),
                     "steps": (
-                        ["Click 'Send via Gmail ↗' (opens Gmail Compose pre-filled)", "Review & click Gmail's Send button", "Click 'Done ✓'"]
-                        if email
-                        else ["Click '1. Copy Pitch'", "Preview '2. Demo ↗'", "Click 'Open Client Post ↗' & hit 'Done ✓'"]
+                        ["Click 'Preview as Client ↗'", "Click 'Send Anonymous Mail' (sends via separate SMTP)", "Replies auto-sync via IMAP!"]
+                        if outreach_ready
+                        else ["Click 'Preview as Client ↗'", "Set separate outreach mailbox in Engine B tab (NOT your personal Gmail)", "Then enable 1-click Auto-Send & Reply Tracking"]
                     ),
                     "url": send_href,
-                    "cta": "Send via Gmail ↗" if email else "Open Client Post ↗",
+                    "cta": "Open Separate Gmail ↗" if send_href and email else ("Open Client Post ↗" if send_href else ""),
+                    "can_smtp_send": bool(outreach_ready and email),
                     "pitch_copy": pitch_txt,
-                    "demo_url": f"/api/freelance/{lead['id']}/demo" if lead.get("demo_path") else "",
+                    "demo_url": preview_url,
                     "inr": float(lead.get("estimated_inr") or 0.0),
                     "bounty_id": lead["id"],
+                    "lead_id": lead["id"],
                     "agent_id": "",
                     "has_kit": False,
                 }
@@ -1369,6 +1438,7 @@ async def get_state(status: str = "all", source: str = "all"):
             "auto_claim_comment_enabled": orch.auto_claim_comment_enabled,
             "code_only_mode": orch.code_only_mode,
             "escrow_only_mode": orch.escrow_only_mode,
+            "outreach_auto_send_enabled": orch.outreach_auto_send_enabled,
             "daily_pr_cap": orch.daily_pr_cap,
             "unlimited_mode": orch.daily_pr_cap == 0,
             "daily_prs_submitted": count_daily_actions("auto_pr_submit"),
@@ -1395,6 +1465,7 @@ async def get_state(status: str = "all", source: str = "all"):
         "tracked_progress": tracked_progress[:30],
         "failed_diagnostics": failed_diagnostics[:30],
         "freelance_leads": freelance_leads,
+        "outreach_stats": outreach_stats,
         "digital_products": digital_products,
         "gumroad": get_cached_gumroad_state(),
         "needs_your_click": needs_your_click[:14],
@@ -1621,7 +1692,7 @@ async def save_settings(payload: SettingsUpdate):
         k: v
         for k, v in payload.model_dump().items()
         if v is not None
-        and not ((k.endswith("_API_KEY") or k.endswith("_TOKEN") or k.endswith("_BACKUP")) and v.strip() == "")
+        and not ((k.endswith("_API_KEY") or k.endswith("_TOKEN") or k.endswith("_BACKUP") or k.endswith("_PASS")) and v.strip() == "")
     }
     try:
         cfg = update_env_values(updates)
@@ -1703,6 +1774,9 @@ async def update_autopilot_config(payload: AutopilotConfigUpdate):
     if payload.escrow_only_mode is not None:
         orch.escrow_only_mode = payload.escrow_only_mode
         set_autopilot_setting("escrow_only_mode", "1" if payload.escrow_only_mode else "0")
+    if payload.outreach_auto_send_enabled is not None:
+        orch.outreach_auto_send_enabled = payload.outreach_auto_send_enabled
+        set_autopilot_setting("outreach_auto_send_enabled", "1" if payload.outreach_auto_send_enabled else "0")
     if payload.daily_pr_cap is not None:
         orch.daily_pr_cap = max(0, min(200, int(payload.daily_pr_cap)))
         set_autopilot_setting("daily_pr_cap", str(orch.daily_pr_cap))
@@ -1724,6 +1798,7 @@ async def update_autopilot_config(payload: AutopilotConfigUpdate):
         "auto_claim_comment_enabled": orch.auto_claim_comment_enabled,
         "code_only_mode": orch.code_only_mode,
         "escrow_only_mode": orch.escrow_only_mode,
+        "outreach_auto_send_enabled": orch.outreach_auto_send_enabled,
         "daily_pr_cap": orch.daily_pr_cap,
         "min_auto_pr_score": orch.min_auto_pr_score,
     }
@@ -2220,7 +2295,7 @@ async def freelance_preview_demo(lead_id: str):
 async def freelance_update_status(lead_id: str, payload: FreelanceStatusRequest):
     if not LEAD_ID_RE.fullmatch(lead_id):
         raise HTTPException(status_code=400, detail="Invalid lead ID format")
-    if payload.status not in {"new", "pitch_ready", "pitched", "won", "paid", "skipped"}:
+    if payload.status not in {"new", "pitch_ready", "pitched", "replied", "won", "paid", "skipped"}:
         raise HTTPException(status_code=400, detail="Invalid lead status")
     lead = get_freelance_lead(lead_id)
     if not lead:
@@ -2415,3 +2490,57 @@ async def gumroad_draft_product(product_id: str):
         return await push_product_draft_via_mcp(product_id)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
+
+
+# ---------- Anonymous Read-Only Demo Showcase & Separate Outreach Mailer Routes ----------
+
+@app.get("/p/{slug}", response_class=HTMLResponse)
+async def public_readonly_demo_view(slug: str):
+    """Locked-down, read-only, zero-personal-identity client demo preview (exact view the recipient sees)."""
+    if not SLUG_RE.fullmatch(slug):
+        raise HTTPException(status_code=404, detail="Demo not found")
+    cand = (PUBLIC_DEMOS_DIR / f"{slug}.html").resolve()
+    if not cand.is_relative_to(PUBLIC_DEMOS_DIR.resolve()) or not cand.is_file():
+        # Lazy-wrap if lead exists with demo_path
+        lead = get_freelance_lead_by_slug(slug)
+        if not lead or not lead.get("demo_path"):
+            raise HTTPException(status_code=404, detail="Demo not found")
+        src_p = Path(str(lead["demo_path"])).resolve()
+        if not src_p.is_relative_to(DEMOS_DIR.resolve()) or not src_p.is_file():
+            raise HTTPException(status_code=404, detail="Demo file missing")
+        cand = save_readonly_demo_file(slug, src_p.read_text(encoding="utf-8", errors="ignore"), lead.get("title", "Preview"))
+    return HTMLResponse(cand.read_text(encoding="utf-8", errors="ignore"))
+
+
+@app.post("/api/outreach/send/{lead_id}")
+async def outreach_send_now(lead_id: str):
+    if not LEAD_ID_RE.fullmatch(lead_id):
+        raise HTTPException(status_code=400, detail="Invalid lead ID format")
+    try:
+        return await send_outreach_email(lead_id, force=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=redact_secrets(str(exc))) from exc
+
+
+@app.post("/api/outreach/sync-replies")
+async def outreach_sync_replies_now():
+    return await sync_outreach_replies()
+
+
+@app.post("/api/outreach/publish-demo/{lead_id}")
+async def outreach_publish_demo_now(lead_id: str):
+    if not LEAD_ID_RE.fullmatch(lead_id):
+        raise HTTPException(status_code=400, detail="Invalid lead ID format")
+    lead = get_freelance_lead(lead_id)
+    if not lead or not lead.get("demo_path"):
+        raise HTTPException(status_code=404, detail="Build demo first")
+    src = Path(str(lead["demo_path"])).resolve()
+    if not src.is_relative_to(DEMOS_DIR.resolve()) or not src.is_file():
+        raise HTTPException(status_code=404, detail="Demo file missing")
+    slug = str(lead.get("public_slug") or f"d_{lead_id[-10:]}")
+    save_readonly_demo_file(slug, src.read_text(encoding="utf-8", errors="ignore"), f"{lead.get('company', '')} — {lead.get('title', '')[:55]}")
+    pub = await publish_demo_publicly(slug)
+    update_freelance_lead(lead_id, {"public_slug": slug, "public_demo_url": pub.get("public_url") or ""})
+    return {"ok": True, "slug": slug, **pub}
