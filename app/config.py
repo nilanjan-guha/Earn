@@ -47,6 +47,7 @@ ALLOWED_ENV_KEYS = {
     "TELEGRAM_API_HASH",
     "USER_UPI_ID",
     "USER_PAYEE_NAME",
+    "USER_GMAIL_ADDRESS",
     "USD_PAYOUT_RAIL",
     "COINDCX_USDC_BSC",
     "COINDCX_USDC_ERC20",
@@ -239,6 +240,7 @@ def get_runtime_config() -> dict[str, Any]:
         "telegram_api_hash": _get("TELEGRAM_API_HASH"),
         "user_upi_id": _get("USER_UPI_ID"),
         "user_payee_name": _get("USER_PAYEE_NAME"),
+        "user_gmail_address": _get("USER_GMAIL_ADDRESS"),
         "usd_payout_rail": _get("USD_PAYOUT_RAIL", "stripe_connect") or "stripe_connect",
         "coindcx_usdc_bsc": _get("COINDCX_USDC_BSC"),
         "coindcx_usdc_erc20": _get("COINDCX_USDC_ERC20"),
@@ -291,6 +293,7 @@ def get_public_config() -> dict[str, Any]:
         "telegram_configured": bool(cfg["telegram_api_id"] and cfg["telegram_api_hash"]),
         "user_upi_id": cfg["user_upi_id"],
         "user_payee_name": cfg["user_payee_name"],
+        "user_gmail_address": cfg["user_gmail_address"],
         "usd_payout_rail": cfg["usd_payout_rail"],
         "coindcx_usdc_bsc": cfg["coindcx_usdc_bsc"],
         "coindcx_usdc_erc20": cfg["coindcx_usdc_erc20"],
@@ -328,6 +331,9 @@ def update_env_values(updates: dict[str, str]) -> dict[str, Any]:
             ok, err = validate_upi_id(clean_val)
             if not ok:
                 raise ValueError(err)
+        elif key == "USER_GMAIL_ADDRESS" and clean_val:
+            if not re.fullmatch(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}", clean_val):
+                raise ValueError("USER_GMAIL_ADDRESS must be a valid email address (e.g. name@gmail.com).")
         elif key in {"ABLITERATION_API_URL", "ABLITERATION_BASE_URL", "HEXBRAIN_API_URL", "HEXBRAIN_MCP_URL"} and clean_val:
             ok, err = is_safe_public_http_url(clean_val, allow_loopback=False)
             if not ok:

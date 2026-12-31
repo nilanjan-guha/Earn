@@ -92,6 +92,7 @@ from app.freelance import (
     DEMOS_DIR,
     add_manual_client_lead,
     auto_prepare_top_leads,
+    build_gmail_compose_url,
     build_pitch_and_demo_for_lead,
     scan_freelance_leads,
 )
@@ -737,6 +738,7 @@ class SettingsUpdate(BaseModel):
     HEXBRAIN_API_KEY: str | None = None
     USER_UPI_ID: str | None = None
     USER_PAYEE_NAME: str | None = None
+    USER_GMAIL_ADDRESS: str | None = None
     USD_PAYOUT_RAIL: str | None = None
     COINDCX_USDC_ERC20: str | None = None
     COINDCX_USDC_BSC: str | None = None
@@ -1245,8 +1247,10 @@ async def get_state(status: str = "all", source: str = "all"):
                         }
                     )
 
-    # Engine B Blinking Actions: Client Gigs with Pitch + Live Demo ready for 1-click send!
+    # Engine B Blinking Actions: Client Gigs with Pitch + Live Demo ready for 1-click Gmail Send!
     freelance_leads = list_freelance_leads(status="all", limit=60)
+    sender_gmail = str(cfg.get("user_gmail_address") or "").strip()
+    payee_name = str(cfg.get("user_payee_name") or "Nilanjan Guha").strip()
     for lead in [l for l in freelance_leads if l.get("status") == "pitch_ready"][:3]:
         akey = f"pitch:{lead['id']}"
         if akey not in dismissed:
@@ -1254,7 +1258,7 @@ async def get_state(status: str = "all", source: str = "all"):
             subj = str(lead.get("pitch_subject") or f"Quick prototype for {lead.get('company')}")
             pitch_txt = str(lead.get("pitch_text") or "")
             send_href = (
-                f"mailto:{email}?subject={quote(subj)}"
+                build_gmail_compose_url(email, subj, pitch_txt, sender_gmail=sender_gmail, payee_name=payee_name)
                 if email
                 else str(lead.get("url") or "")
             )
@@ -1265,10 +1269,18 @@ async def get_state(status: str = "all", source: str = "all"):
                     "urgency": "high",
                     "kind": "SEND PITCH",
                     "title": f"Client Gig Ready ({lead['fit_score']}% fit): {lead['company']} — {lead['title'][:46]}",
-                    "reason": f"AI wrote your 4-line human pitch & built a live working demo ({lead.get('budget_text', '')}). Copy pitch + send once to land fast UPI/PayPal cash!",
-                    "steps": ["Click '1. Copy Pitch'", "Preview '2. Demo ↗'", "Click 'Send Pitch ↗' & hit 'Done ✓'"],
+                    "reason": (
+                        f"Your email to {email} is 100% pre-filled in Gmail ({sender_gmail or 'your Gmail'}) with Subject + 4-line pitch + working demo ready. Just click Send!"
+                        if email
+                        else f"4-line human pitch & working demo ready ({lead.get('budget_text', '')}). Copy pitch & apply once!"
+                    ),
+                    "steps": (
+                        ["Click 'Send via Gmail ↗' (opens Gmail Compose pre-filled)", "Review & click Gmail's Send button", "Click 'Done ✓'"]
+                        if email
+                        else ["Click '1. Copy Pitch'", "Preview '2. Demo ↗'", "Click 'Open Client Post ↗' & hit 'Done ✓'"]
+                    ),
                     "url": send_href,
-                    "cta": "Email Client ↗" if email else "Open Client Post ↗",
+                    "cta": "Send via Gmail ↗" if email else "Open Client Post ↗",
                     "pitch_copy": pitch_txt,
                     "demo_url": f"/api/freelance/{lead['id']}/demo" if lead.get("demo_path") else "",
                     "inr": float(lead.get("estimated_inr") or 0.0),

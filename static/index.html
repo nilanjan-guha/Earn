@@ -49,7 +49,9 @@
   </header>
 
   <main class="shell">
-    <div id="conn-error" class="error-banner" role="alert">Connecting to Earn Autopilot on http://127.0.0.1:8000... (If you opened this HTML file directly, run <code>python run.py</code> or double-click <code>start_autopilot.bat</code> and open <strong>http://127.0.0.1:8000</strong>.)</div>
+    <div id="conn-error" class="error-banner" role="alert">Connecting to Earn Autopilot on http://127.0.0.1:8000... (If
+      you opened this HTML file directly, run <code>python run.py</code> or double-click
+      <code>start_autopilot.bat</code> and open <strong>http://127.0.0.1:8000</strong>.)</div>
     <div id="payment-alert-banner" class="payment-alert-banner hidden" role="status" aria-live="polite">
       <span id="payment-alert-text"></span>
       <button id="btn-dismiss-alerts" type="button" class="btn emerald sm">Dismiss</button>
@@ -318,6 +320,10 @@
           <label class="form-field">
             <span>Payee Display Name</span>
             <input id="set-payee" type="text" class="search-input" placeholder="Your Name" />
+          </label>
+          <label class="form-field">
+            <span>Gmail Sender (1-Click Pre-Filled Compose)</span>
+            <input id="set-gmail" type="email" class="search-input" placeholder="yourname@gmail.com" />
           </label>
           <label class="form-field">
             <span>Skills (comma-separated)</span>

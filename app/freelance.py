@@ -9,6 +9,7 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 import httpx
 
@@ -113,6 +114,40 @@ def _strip_html(raw: str, max_len: int = 2400) -> str:
     txt = html.unescape(HTML_TAG_RE.sub(" ", raw or ""))
     txt = re.sub(r"\s+", " ", txt).strip()
     return txt[:max_len]
+
+
+def build_gmail_compose_url(
+    to_email: str,
+    subject: str,
+    body: str,
+    sender_gmail: str = "",
+    payee_name: str = "",
+) -> str:
+    """Build an official Gmail Web Compose URL pre-filled with authuser, To, Subject, and full Body (1-click Send)."""
+    to_clean = (to_email or "").strip()
+    if not to_clean or "@" not in to_clean:
+        return ""
+    su_clean = re.sub(r"[\r\n]+", " ", (subject or "").strip())[:120]
+    body_clean = (body or "").strip()
+    sig_name = (payee_name or "Nilanjan Guha").strip()
+    if sig_name.lower() not in body_clean.lower() and "github.com/nilanjan-guha" not in body_clean.lower():
+        body_clean = f"{body_clean}\n\nBest,\n{sig_name}\nGitHub: https://github.com/nilanjan-guha"
+    # Keep total URL safely within Gmail web query limits (~1800 chars encoded)
+    body_clean = body_clean[:1200]
+    params: list[tuple[str, str]] = []
+    sender_clean = (sender_gmail or "").strip()
+    if sender_clean and "@" in sender_clean:
+        params.append(("authuser", sender_clean))
+    params.extend(
+        [
+            ("view", "cm"),
+            ("fs", "1"),
+            ("to", to_clean),
+            ("su", su_clean),
+            ("body", body_clean),
+        ]
+    )
+    return "https://mail.google.com/mail/?" + urlencode(params)
 
 
 def _make_lead_id(source: str, unique_key: str) -> str:

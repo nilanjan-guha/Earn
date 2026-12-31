@@ -856,6 +856,26 @@ function renderEarningsTab() {
   }
 }
 
+function buildGmailComposeUrl(toEmail, subject, bodyText) {
+  const to = String(toEmail || "").trim();
+  if (!to || !to.includes("@")) return "";
+  const cfg = state?.config || {};
+  const sender = String(cfg.user_gmail_address || "").trim();
+  const payee = String(cfg.user_payee_name || "Nilanjan Guha").trim();
+  let body = String(bodyText || "").trim();
+  if (body && !body.toLowerCase().includes("github.com/nilanjan-guha")) {
+    body += `\n\nBest,\n${payee}\nGitHub: https://github.com/nilanjan-guha`;
+  }
+  const params = new URLSearchParams();
+  if (sender && sender.includes("@")) params.set("authuser", sender);
+  params.set("view", "cm");
+  params.set("fs", "1");
+  params.set("to", to);
+  params.set("su", String(subject || "").slice(0, 120));
+  if (body) params.set("body", body.slice(0, 1200));
+  return `https://mail.google.com/mail/?${params.toString()}`;
+}
+
 function renderClientGigsTab() {
   const box = document.getElementById("gigs-box");
   const cntEl = document.getElementById("gigs-count");
@@ -876,7 +896,9 @@ function renderClientGigsTab() {
       const hasPitch = Boolean(l.pitch_text);
       const isReady = l.status === "pitch_ready";
       const email = String(l.contact_email || "").trim();
-      const sendUrl = email ? `mailto:${email}?subject=${encodeURIComponent(l.pitch_subject || l.title)}` : safeUrl(l.url);
+      const sendUrl = email
+        ? buildGmailComposeUrl(email, l.pitch_subject || l.title, l.pitch_text || "")
+        : safeUrl(l.url);
       const skills = (Array.isArray(l.skills_matched) ? l.skills_matched : []).slice(0, 5).join(", ");
       const stCls = l.status === "paid" ? "green" : isReady ? "amber" : l.status === "pitched" ? "violet" : "blue";
       return `
@@ -889,13 +911,13 @@ function renderClientGigsTab() {
             </div>
           </div>
           <div class="intel-detail">${esc(l.budget_text || "")} ${l.estimated_inr > 0 ? `(${fmtInr(l.estimated_inr)})` : ""} · ${esc(skills || l.source)} ${email ? `· Direct Email: ${esc(email)}` : ""}</div>
-          ${hasPitch ? `<div class="lesson-line"><strong>AI Pitch:</strong> ${esc(String(l.pitch_text).slice(0, 220))}</div>` : ""}
+          ${hasPitch ? `<div class="lesson-line"><strong>Pre-filled Email Pitch:</strong> ${esc(String(l.pitch_text).slice(0, 220))}</div>` : ""}
           <div class="card-actions">
             <span class="repo-tag">${esc(l.demo_summary || l.source)}</span>
             <div class="action-group">
               ${!hasPitch ? `<button type="button" class="btn xs primary" data-build-pitch="${esc(l.id)}">Build Pitch &amp; Demo</button>` : `<button type="button" class="btn xs primary" data-copy-lead-pitch="${esc(l.id)}">1. Copy Pitch</button>`}
               ${l.demo_path ? `<a class="btn xs" href="/api/freelance/${esc(l.id)}/demo" target="_blank" rel="noopener noreferrer">2. Live Demo ↗</a>` : ""}
-              ${sendUrl ? `<a class="btn xs ${isReady ? "btn-blink emerald" : ""}" href="${esc(sendUrl)}" target="_blank" rel="noopener noreferrer">${email ? "Email Client ↗" : "Open Gig ↗"}</a>` : ""}
+              ${sendUrl ? `<a class="btn xs ${isReady ? "btn-blink emerald" : ""}" href="${esc(sendUrl)}" target="_blank" rel="noopener noreferrer">${email ? "Send via Gmail ↗" : "Open Gig ↗"}</a>` : ""}
               ${isReady ? `<button type="button" class="btn xs" data-lead-status="${esc(l.id)}" data-new-st="pitched">Sent &check;</button>` : ""}
               ${l.status !== "paid" ? `<button type="button" class="btn xs emerald" data-lead-paid="${esc(l.id)}">Paid ₹</button>` : `<span class="pill green">PAID &check;</span>`}
             </div>
@@ -2218,6 +2240,7 @@ function openSettingsModal() {
   setVal("set-upi", c.user_upi_id || "");
   setVal("set-usd-rail", c.usd_payout_rail || "stripe_connect");
   setVal("set-payee", c.user_payee_name || "");
+  setVal("set-gmail", c.user_gmail_address || "");
   setVal("set-skills", c.user_skills_csv || "");
   setVal("set-evm", c.coindcx_usdc_erc20 || c.coindcx_eth_erc20 || "");
   setVal("set-base", c.coindcx_usdc_base || "");
@@ -2584,6 +2607,7 @@ document.getElementById("settings-form")?.addEventListener("submit", async (ev) 
         USER_UPI_ID: v("set-upi"),
         USD_PAYOUT_RAIL: v("set-usd-rail") || "stripe_connect",
         USER_PAYEE_NAME: v("set-payee"),
+        USER_GMAIL_ADDRESS: v("set-gmail"),
         USER_SKILLS: v("set-skills"),
         COINDCX_ETH_ERC20: evm,
         COINDCX_USDC_ERC20: evm,

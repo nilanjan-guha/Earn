@@ -901,6 +901,22 @@ def test_zero_footprint_and_security_hardening(tmp_path: Path, monkeypatch: pyte
     assert client.get("/api/freelance/bad..id/demo").status_code == 400
     assert client.get("/api/products/bad..id/zip").status_code == 400
 
+    # 6. 1-Click Pre-Filled Gmail Web Compose URL (authuser + To + Subject + Body)
+    gurl = freelance.build_gmail_compose_url(
+        "founder@startup.io",
+        "Quick prototype for Startup",
+        "Built a small working demo for your Postgres RLS setup.",
+        sender_gmail="nilanjanguha8@gmail.com",
+        payee_name="Nilanjan Guha",
+    )
+    assert gurl.startswith("https://mail.google.com/mail/?")
+    assert "authuser=nilanjanguha8%40gmail.com" in gurl
+    assert "view=cm" in gurl and "fs=1" in gurl
+    assert "to=founder%40startup.io" in gurl
+    assert "su=Quick+prototype+for+Startup" in gurl
+    assert "body=" in gurl and "github.com" in gurl
+
+
 
 
 
