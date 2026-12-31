@@ -519,8 +519,26 @@ async def _continuous_solver_loop() -> None:
                     await _autonomous_post_sync_actions({})
                     await asyncio.sleep(8.0)
                     continue
-                # Queue ran dry -> immediately trigger a deep-page scan to hunt fresh bounties!
+                # Queue ran dry -> first auto-heal 1 fixable failed/low-score code bounty, then trigger deep-page scan!
                 empty_cycles += 1
+                healed_one = False
+                for fb in list_jobs(status="failed", source="all", limit=60):
+                    if fb.get("source") not in {"bountyhub_bounty", "opire_bounty", "github_bounty"}:
+                        continue
+                    if fb.get("legit_status") in {"FAKE_OR_MIRROR", "CROWDED", "UNFUNDED_OR_CLAIM_FIRST"}:
+                        continue
+                    if is_giant_monorepo(str(fb.get("company") or "")) or float(fb.get("estimated_inr") or 0) <= 0:
+                        continue
+                    if "solizardking/crust" in str(fb.get("company") or "").lower():
+                        continue
+                    if int(fb.get("retry_count") or 0) < 3:
+                        update_job(fb["id"], {"status": "discovered", "resume_priority": 1})
+                        log_event(f"Auto-Healer requeued failed bounty '{fb['title'][:48]}' for surgical retry.", level="action", source="autopilot")
+                        healed_one = True
+                        break
+                if healed_one:
+                    await asyncio.sleep(5.0)
+                    continue
                 if orch.auto_scan_enabled:
                     log_event(
                         f"Solver queue hit 0 — triggering deep-page scout scan #{empty_cycles} immediately for fresh code bounties...",
@@ -923,6 +941,69 @@ async def get_state(status: str = "all", source: str = "all"):
         )
     tracked_progress.sort(key=lambda x: (-int(x["step_index"]), -float(x["estimated_inr"]), str(x["updated_at"])), reverse=False)
 
+    # Build Failure Diagnostics list (failed or low-score < min_auto_pr_score non-submitted code bounties)
+    failed_diagnostics: list[dict[str, Any]] = []
+    for b in all_bounties:
+        st = str(b.get("status") or "")
+        if st in {"submitted", "paid", "closed_upstream"}:
+            continue
+        if b.get("source") not in {"bountyhub_bounty", "opire_bounty", "github_bounty", "custom"}:
+            continue
+        ag = ag_by_bounty.get(b["id"]) or {}
+        score = int(ag.get("review_score") or 0)
+        is_failed_job = st == "failed" or (ag and ag.get("status") == "failed")
+        is_low_ready = st == "ready_for_review" and score < orch.min_auto_pr_score
+        if not (is_failed_job or is_low_ready):
+            continue
+        err_txt = str(ag.get("error_text") or "").strip()
+        syn_rep = str(ag.get("syntax_report") or "").strip()
+        rev_notes = str(ag.get("review_notes") or "").strip()
+        raw_diag = err_txt or (syn_rep if ag and not ag.get("syntax_ok") else "") or rev_notes or str(b.get("legit_reason") or "Failed previous solve attempt")
+        low_d = raw_diag.lower()
+        if "no repo file edits" in low_d or "truncated" in low_d:
+            cat = "Format / Truncated"
+        elif "verification failed" in low_d or "syntax" in low_d or "ruff" in low_d or "inline style" in low_d or "test failed" in low_d:
+            cat = "Syntax / Test Fail"
+        elif "429" in low_d or "timed out" in low_d or "providers failed" in low_d:
+            cat = "AI Quota / Timeout"
+        elif "clone" in low_d or "repo_too_large" in low_d:
+            cat = "Repo Clone"
+        elif b.get("legit_status") in {"FAKE_OR_MIRROR", "CROWDED", "UNFUNDED_OR_CLAIM_FIRST"}:
+            cat = str(b.get("legit_status"))
+        elif score < orch.min_auto_pr_score:
+            cat = f"Critic {score}/100"
+        else:
+            cat = "Failed"
+
+        can_heal = (
+            b.get("legit_status") not in {"FAKE_OR_MIRROR", "CROWDED", "UNFUNDED_OR_CLAIM_FIRST"}
+            and b.get("agent_access") not in {"HUMAN_ONLY", "NO_AI_POLICY"}
+            and not is_giant_monorepo(str(b.get("company") or ""))
+            and float(b.get("estimated_inr") or 0) > 0
+        )
+        failed_diagnostics.append(
+            {
+                "bounty_id": b["id"],
+                "agent_id": ag.get("id") or "",
+                "source": b.get("source") or "",
+                "company": b.get("company") or "",
+                "title": b.get("title") or "",
+                "url": b.get("url") or "",
+                "budget_text": b.get("budget_text") or "",
+                "estimated_inr": float(b.get("estimated_inr") or 0.0),
+                "status": st,
+                "legit_status": b.get("legit_status") or "UNCHECKED",
+                "review_score": score,
+                "retry_count": int(b.get("retry_count") or 0),
+                "category": cat,
+                "diagnosis": raw_diag[:240],
+                "can_auto_heal": can_heal,
+                "updated_at": b.get("updated_at") or "",
+            }
+        )
+    failed_diagnostics.sort(key=lambda x: (0 if x["can_auto_heal"] else 1, -float(x["estimated_inr"]), -int(x["review_score"])))
+    counts["failed_fixable"] = sum(1 for x in failed_diagnostics if x["can_auto_heal"])
+
     ledger = get_ledger_summary(cfg["manual_budget_cap_inr"])
     pending_pr_inr = round(
         sum(float(p["estimated_inr"]) for p in submitted_prs if p["status"] == "submitted" and p["review_status"] != "CLOSED"),
@@ -1114,6 +1195,7 @@ async def get_state(status: str = "all", source: str = "all"):
         "agents": agents,
         "submitted_prs": submitted_prs,
         "tracked_progress": tracked_progress[:30],
+        "failed_diagnostics": failed_diagnostics[:30],
         "needs_your_click": needs_your_click[:12],
         "earnings_pipeline": {
             "verified_onchain_live_inr": float(wallet.get("total_onchain_inr") or 0.0),
@@ -1452,8 +1534,62 @@ async def run_autopilot_batch():
     if orch.solving_batch:
         return {"status": "already_solving", "solved": 0}
     orch.auto_spawn_session_cap += 3
-    asyncio.create_task(_run_autopilot_solve_batch(max_count=3))
-    return {"status": "started", "batch_size": 3}
+    asyncio.create_task(_run_autopilot_solve_batch(max_count=2))
+    return {"status": "started", "batch_size": 2}
+
+
+@app.post("/api/bounties/{bounty_id}/auto-heal")
+async def auto_heal_bounty_endpoint(bounty_id: str):
+    bounty = get_job(bounty_id)
+    if not bounty:
+        raise HTTPException(status_code=404, detail="Bounty not found")
+    ags = get_agents_for_bounty(bounty_id)
+    prev_diag = ""
+    if ags:
+        last = ags[0]
+        prev_diag = str(last.get("error_text") or last.get("syntax_report") or last.get("review_notes") or "")[:240]
+    update_job(bounty_id, {"status": "discovered", "retry_count": 0, "resume_priority": 1})
+    fix_note = (
+        f"AUTO-HEAL RETRY: Previous attempt failed/scored low because: {prev_diag}. "
+        "Fix that exact root cause cleanly using surgical ===REPLACE:=== edits and full tests."
+        if prev_diag
+        else "AUTO-HEAL RETRY: Produce a minimal, surgical, test-verified patch."
+    )
+    log_event(f"Auto-Heal started for '{bounty['title'][:50]}' (prev: {prev_diag[:90] or 'retry'}).", level="action", source="autopilot")
+    try:
+        res = await spawn_specialist_agent_for_bounty(
+            bounty_id=bounty_id,
+            task_mode="coding",
+            provider_override="auto",
+            manual_note=fix_note,
+            skip_if_claimed=False,
+        )
+        ag = res.get("agent") or {}
+        if orch.auto_submit_pr_enabled and ag.get("repo_cloned") and ag.get("syntax_ok") and int(ag.get("review_score") or 0) >= orch.min_auto_pr_score:
+            await auto_submit_pr_if_eligible(ag["id"], daily_cap=orch.daily_pr_cap, min_score=orch.min_auto_pr_score)
+        return {"ok": True, "result": res}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/bounties/auto-heal-all")
+async def auto_heal_all_endpoint():
+    healed_ids: list[str] = []
+    for b in list_jobs(status="failed", source="all", limit=80):
+        if len(healed_ids) >= 3:
+            break
+        if b.get("source") not in {"bountyhub_bounty", "opire_bounty", "github_bounty"}:
+            continue
+        if b.get("legit_status") in {"FAKE_OR_MIRROR", "CROWDED", "UNFUNDED_OR_CLAIM_FIRST"}:
+            continue
+        if is_giant_monorepo(str(b.get("company") or "")) or float(b.get("estimated_inr") or 0) <= 0:
+            continue
+        update_job(b["id"], {"status": "discovered", "retry_count": 0, "resume_priority": 1})
+        healed_ids.append(b["id"])
+    if healed_ids and not orch.solving_batch:
+        asyncio.create_task(_run_autopilot_solve_batch(max_count=2))
+    log_event(f"Auto-Heal All requeued {len(healed_ids)} fixable failed bounty(s) at top priority.", level="action", source="autopilot")
+    return {"ok": True, "requeued": len(healed_ids), "bounty_ids": healed_ids}
 
 
 # ---------- Dynamic Specialist Agent Endpoints ----------

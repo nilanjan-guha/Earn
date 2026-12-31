@@ -139,6 +139,7 @@
         <div class="pane-head">
           <div class="tab-bar" role="tablist">
             <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="earnings">Earnings &amp; PRs</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="failed">Failed (<span id="failed-count">0</span>)</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="logs">Live Log (<span id="log-count">0</span>)</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="models">Sources &amp; AI</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="memory">Evolution</button>
@@ -151,6 +152,14 @@
 
         <div id="panel-earnings" class="intel-body scroll-pane">
           <div id="earnings-box" class="intel-stack"></div>
+        </div>
+
+        <div id="panel-failed" class="intel-body hidden scroll-pane">
+          <div class="wallet-top">
+            <span id="failed-summary-line" class="kpi-sub">Root-Cause Diagnostics &amp; Auto-Healer</span>
+            <button id="btn-auto-heal-all" type="button" class="btn xs amber">Auto-Heal Top 3</button>
+          </div>
+          <div id="failed-box" class="intel-stack"></div>
         </div>
 
         <div id="panel-logs" class="intel-body hidden">

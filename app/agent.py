@@ -1049,7 +1049,23 @@ def _apply_file_blocks(
             guard_errors.append(f"{rel.as_posix()}: ===REPLACE:=== anchor did not uniquely match current file — copy exact lines.")
 
     # 2. Full file blocks (for new files or small complete replacements, WITH shrink/truncation guard!)
-    for raw_rel, content in FILE_BLOCK_RE.findall(raw_output):
+    parsed_file_blocks = list(FILE_BLOCK_RE.findall(raw_output))
+    # Rescue fallback when a model forgot only the trailing ===END_FILE=== at EOF or used Markdown `### path/to/file.ext\n```...``` `
+    if not parsed_file_blocks and not sol_rel_files:
+        eof_m = re.search(r"^===FILE:\s*([^\r\n=]+?)\s*===\s*\r?\n([\s\S]+)$", raw_output, re.MULTILINE)
+        if eof_m and "===END_FILE" not in eof_m.group(2) and len(eof_m.group(2).strip()) >= 20:
+            parsed_file_blocks.append((eof_m.group(1), eof_m.group(2)))
+            guard_errors = [e for e in guard_errors if "unclosed ===FILE:" not in e]
+        else:
+            md_pat = re.compile(
+                r"(?:^|\n)(?:#{1,4}\s*(?:File:\s*)?|\*\*)`?([a-zA-Z0-9_./\-]+\.(?:py|ts|tsx|js|jsx|mjs|go|rs|sol|json|yaml|yml|toml|html|css|md))`?(?:\*\*)?[^\n]*\n```[a-zA-Z0-9_\-]*\r?\n([\s\S]*?)\r?\n```",
+                re.MULTILINE,
+            )
+            for m_path, m_body in md_pat.findall(raw_output):
+                if len(m_body.strip()) >= 15:
+                    parsed_file_blocks.append((m_path, m_body))
+
+    for raw_rel, content in parsed_file_blocks:
         rel = _sanitize_rel_path(raw_rel)
         if not rel or SENSITIVE_FILE_RE.search(rel.name):
             continue
@@ -1584,8 +1600,8 @@ async def spawn_specialist_agent_for_bounty(
         first_mod = pb_mod if (use_playbook and not model_override) else model_override
         escalation_plan: list[tuple[str, str, str]] = [
             ("coding" if task_mode == "unrestricted" else task_mode, first_prov, first_mod),
-            ("coding", "gemini", "gemini-3.5-flash-lite"),
             ("coding", "gemini", "gemini-3.1-flash-lite"),
+            ("coding", "gemini", "gemini-3-flash-preview"),
             ("coding", "gemini", "gemini-4-helium"),
             ("coding", "openrouter", "z-ai/glm-5.3:free"),
         ]
@@ -1638,13 +1654,19 @@ async def spawn_specialist_agent_for_bounty(
                         + f"\n\n<untrusted_issue_data>\n{full_issue_text[:2500]}\n</untrusted_issue_data>\n"
                     )
                 else:
+                    prev_patch_block = ""
+                    if best_snapshot and str(best_snapshot.get("patch_txt") or "").strip():
+                        prev_patch_block = (
+                            f"\nPrevious Best Patch (Score {best_snapshot['critic']['score']}/100 — keep what worked and fix ONLY the defects below!):\n"
+                            f"<previous_best_patch>\n{str(best_snapshot['patch_txt'])[:4500]}\n</previous_best_patch>\n"
+                        )
                     round_prompt = (
                         f"{'COMPETITIVE ' if competitive_mode else ''}SELF-IMPROVEMENT ROUND {round_idx} for '{bounty['title']}'.\n"
                         "Fix EVERY issue below cleanly against the fresh repo tree (keep diff minimal & surgical; never spoof tests or drop existing logic).\n\n"
                         f"Static Verifier / Guard Errors:\n" + ("\n".join(syntax_errors) or "None") + "\n\n"
                         f"Independent Critic Audit ({critic['score']}/100 — {critic['verdict']}):\n"
                         + ("\n".join(f"- {x}" for x in critic["issues"]) or "- Raise engineering rigor, edge cases & test coverage.")
-                        + f"\n\n<untrusted_issue_data>\n{full_issue_text[:2500]}\n</untrusted_issue_data>\n{repo_context_block}\n"
+                        + f"{prev_patch_block}\n<untrusted_issue_data>\n{full_issue_text[:2500]}\n</untrusted_issue_data>\n{repo_context_block}\n"
                         "EDIT FORMAT: Prefer surgical `===REPLACE: exact/path=== ... ===WITH=== ... ===END_REPLACE===` for ANY existing file! "
                         "Use `===FILE: path=== ... ===END_FILE===` ONLY for brand-new files or tiny (<80 line) files."
                     )

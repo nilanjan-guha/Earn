@@ -471,8 +471,12 @@ async def _inspect_pr_ci_and_reviews(
 
     if failures:
         first_fail = failures[0]
-        if "cla" in first_fail.lower():
+        ff_low = first_fail.lower()
+        if "cla" in ff_low:
             ci_label = f"CLA REQUIRED ({first_fail[:28]})"
+        elif any(p in ff_low for p in ("vercel", "netlify", "cloudflare pages", "render", "chromatic")):
+            # External fork PRs lack repo preview deployment secrets — NOT a real code CI failure!
+            ci_label = f"PREVIEW AUTH ({first_fail[:24]})"
         else:
             ci_label = f"CI FAIL ({first_fail[:28]})"
     elif pendings:

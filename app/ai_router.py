@@ -567,11 +567,11 @@ def _build_route_plan(
     if prov != "auto":
         plan = [(prov, model_override or default_for(prov))]
         for candidate in [
-            ("gemini", "gemini-4-helium"),
-            ("gemini", "gemini-3-flash-preview"),
             ("gemini", "gemini-3.5-flash-lite"),
             ("gemini", "gemini-3.1-flash-lite"),
+            ("gemini", "gemini-3-flash-preview"),
             ("gemini", "gemini-3.5-flash"),
+            ("gemini", "gemini-4-helium"),
             ("gemini", "gemini-3.8-flash"),
             ("openrouter", "z-ai/glm-5.3:free"),
             ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
@@ -585,11 +585,11 @@ def _build_route_plan(
     mode = (task_mode or "standard").lower().strip()
     if mode == "unrestricted":
         return [
-            ("gemini", model_override or "gemini-4-helium"),
-            ("gemini", "gemini-3-flash-preview"),
-            ("gemini", "gemini-3.5-flash-lite"),
+            ("gemini", model_override or "gemini-3.5-flash-lite"),
             ("gemini", "gemini-3.1-flash-lite"),
+            ("gemini", "gemini-3-flash-preview"),
             ("gemini", "gemini-3.5-flash"),
+            ("gemini", "gemini-4-helium"),
             ("gemini", "gemini-3.8-flash"),
             ("openrouter", "z-ai/glm-5.3:free"),
             ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
@@ -599,18 +599,18 @@ def _build_route_plan(
         return [
             ("gemini", "gemini-3.1-flash-lite"),
             ("gemini", "gemini-3.5-flash-lite"),
-            ("gemini", "gemini-4-helium"),
             ("gemini", "gemini-3-flash-preview"),
+            ("gemini", "gemini-4-helium"),
             ("openrouter", "openrouter/free"),
             ("cloudflare", model_override or default_for("cloudflare")),
         ]
     if mode == "coding":
         return [
-            ("gemini", model_override or "gemini-4-helium"),
-            ("gemini", "gemini-3-flash-preview"),
-            ("gemini", "gemini-3.5-flash-lite"),
+            ("gemini", model_override or "gemini-3.5-flash-lite"),
             ("gemini", "gemini-3.1-flash-lite"),
+            ("gemini", "gemini-3-flash-preview"),
             ("gemini", "gemini-3.5-flash"),
+            ("gemini", "gemini-4-helium"),
             ("gemini", "gemini-3.8-flash"),
             ("gemini", "gemini-4-hydrogen"),
             ("openrouter", "z-ai/glm-5.3:free"),

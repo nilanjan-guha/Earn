@@ -730,6 +730,66 @@ function renderEarningsTab() {
   }
 }
 
+function renderFailedTab() {
+  const box = document.getElementById("failed-box");
+  const cntEl = document.getElementById("failed-count");
+  const sumEl = document.getElementById("failed-summary-line");
+  if (!box || !state) return;
+  const items = Array.isArray(state.failed_diagnostics) ? state.failed_diagnostics : [];
+  const fixable = items.filter((x) => x.can_auto_heal);
+  if (cntEl) cntEl.textContent = String(fixable.length || items.length);
+  if (sumEl) {
+    sumEl.textContent = `${fixable.length} fixable auto-healable · ${items.length - fixable.length} skipped/non-legit`;
+  }
+  if (!items.length) {
+    box.innerHTML = `<div class="panel muted-text">Zero failed coding bounties — every attempted bounty is passing cleanly!</div>`;
+    return;
+  }
+  box.innerHTML = items
+    .map((f) => {
+      const href = safeUrl(f.url);
+      const pillCls = f.can_auto_heal ? "amber" : "rose";
+      return `
+        <div class="intel-card">
+          <div class="intel-title">
+            <span>${href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(f.company || f.source)} ↗</a>` : esc(f.company)}</span>
+            <div class="badges">
+              ${f.estimated_inr > 0 ? `<span class="pill green">${fmtInr(f.estimated_inr)}</span>` : ""}
+              <span class="pill ${pillCls}">${esc(f.category)}</span>
+            </div>
+          </div>
+          <div class="intel-detail"><strong>${esc(String(f.title || "").slice(0, 90))}</strong></div>
+          <div class="lesson-line"><strong>Why it failed:</strong> ${esc(f.diagnosis)}</div>
+          <div class="card-actions">
+            <span class="repo-tag">Retries: ${Number(f.retry_count || 0)}/3 · Legit: ${esc(f.legit_status)}</span>
+            <div class="action-group">
+              ${f.can_auto_heal ? `<button type="button" class="btn xs primary" data-auto-heal="${esc(f.bounty_id)}">Auto-Fix Now</button>` : `<span class="pill">Auto-Skipped</span>`}
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  box.querySelectorAll("[data-auto-heal]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const bid = btn.dataset.autoHeal || "";
+      if (!bid) return;
+      btn.disabled = true;
+      btn.textContent = "Healing...";
+      try {
+        await api(`/api/bounties/${encodeURIComponent(bid)}/auto-heal`, { method: "POST" });
+        toast("Auto-Heal finished — check Earnings & PRs!");
+        await refresh();
+      } catch (err) {
+        toast(`Auto-Heal error: ${err.message}`, 4500);
+        btn.disabled = false;
+        btn.textContent = "Auto-Fix Now";
+      }
+    });
+  });
+}
+
 function renderSourcesAndModelsTab() {
   if (!state) return;
   const { counts, custom_feeds, model_leaderboard, best_model, config } = state;
@@ -1702,6 +1762,7 @@ function render() {
 
   // Right pane tabs
   renderEarningsTab();
+  renderFailedTab();
   renderLogs(logs);
   renderSourcesAndModelsTab();
 
@@ -1825,11 +1886,28 @@ document.querySelectorAll(".tab-btn").forEach((btn) => {
       b.setAttribute("aria-selected", on ? "true" : "false");
     });
     document.getElementById("panel-earnings")?.classList.toggle("hidden", activeTab !== "earnings");
+    document.getElementById("panel-failed")?.classList.toggle("hidden", activeTab !== "failed");
     document.getElementById("panel-logs")?.classList.toggle("hidden", activeTab !== "logs");
     document.getElementById("panel-models")?.classList.toggle("hidden", activeTab !== "models");
     document.getElementById("panel-memory")?.classList.toggle("hidden", activeTab !== "memory");
     document.getElementById("log-tools-wrap")?.classList.toggle("hidden", activeTab !== "logs");
   });
+});
+
+document.getElementById("btn-auto-heal-all")?.addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  btn.textContent = "Healing...";
+  try {
+    const res = await api("/api/bounties/auto-heal-all", { method: "POST" });
+    toast(`Auto-Heal queued ${res.requeued || 0} failed coding bounty(s) at top priority!`);
+    await refresh();
+  } catch (err) {
+    toast(`Auto-Heal error: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Auto-Heal Top 3";
+  }
 });
 
 document.querySelectorAll(".log-chip").forEach((chip) => {

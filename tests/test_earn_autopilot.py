@@ -44,9 +44,9 @@ def test_ai_router_frontier_plans_and_cooldowns():
 
     cfg = get_runtime_config()
     coding_plan = ai_router._build_route_plan("coding", "auto", "", cfg)
-    assert coding_plan[0] == ("gemini", "gemini-4-helium")
+    assert coding_plan[0] == ("gemini", "gemini-3.5-flash-lite")
     assert ("gemini", "gemini-3.1-flash-lite") in coding_plan
-    assert ("gemini", "gemini-3.5-flash-lite") in coding_plan
+    assert ("gemini", "gemini-4-helium") in coding_plan
     assert ("openrouter", "z-ai/glm-5.3:free") in coding_plan
 
     writing_plan = ai_router._build_route_plan("writing", "auto", "", cfg)
@@ -721,6 +721,69 @@ def test_auto_cleanup_finished_forks_safety_gates(tmp_path: Path, monkeypatch: p
     assert res["deleted"] == 1
     assert mock_del.called
     assert db.has_recorded_action("auto_fork_delete", "org/old-repo") is True
+
+
+def test_multiformat_rescue_parser_and_failed_diagnostics_auto_heal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_heal.db")
+    db.init_db()
+    from app import main as app_main
+
+    # 1. Rescue parser recovers Markdown `### File: src/app.py` when strict ===FILE:=== omitted
+    sol_dir = tmp_path / "sol"
+    repo_dir = tmp_path / "repo"
+    sol_dir.mkdir()
+    repo_dir.mkdir()
+    md_out = "Here is the fix:\n\n### File: src/helper.py\n```python\ndef double(x: int) -> int:\n    return x * 2\n```\n"
+    sol_files, repo_files, errs = agent._apply_file_blocks(md_out, sol_dir, repo_dir, True)
+    assert "src/helper.py" in sol_files
+    assert "src/helper.py" in repo_files
+    assert errs == []
+
+    # 2. Failed diagnostics & /api/bounties/auto-heal-all
+    db.upsert_discovered_job(
+        {
+            "id": "gh_fail_1",
+            "source": "opire_bounty",
+            "title": "Fix retry loop (50 USDC)",
+            "company": "acme/sdk",
+            "url": "https://github.com/acme/sdk/issues/10",
+            "budget_text": "50 USDC",
+            "currency": "USDC",
+            "chain_match": "matched",
+            "estimated_inr": 4800.0,
+            "legit_status": "LEGIT_ESCROWED",
+        }
+    )
+    db.update_job("gh_fail_1", {"status": "failed", "retry_count": 2})
+    db.create_spawned_agent(
+        {
+            "id": "agent_fail1",
+            "bounty_id": "gh_fail_1",
+            "bounty_title": "Fix retry loop (50 USDC)",
+            "agent_name": "Test",
+            "specialty": "coding",
+            "status": "failed",
+            "error_text": "Model produced no repo file edits (Critic 0/100)",
+        }
+    )
+
+    client = TestClient(app_main.app, raise_server_exceptions=False)
+    r_st = client.get("/api/state")
+    assert r_st.status_code == 200
+    f_list = r_st.json()["failed_diagnostics"]
+    assert len(f_list) == 1
+    assert f_list[0]["category"] == "Format / Truncated"
+    assert f_list[0]["can_auto_heal"] is True
+
+    with patch("app.main._run_autopilot_solve_batch", new=AsyncMock(return_value=0)):
+        r_heal = client.post("/api/bounties/auto-heal-all")
+    assert r_heal.status_code == 200
+    assert r_heal.json()["requeued"] == 1
+    re_job = db.get_job("gh_fail_1")
+    assert re_job["status"] == "discovered"
+    assert int(re_job["retry_count"]) == 0
+    assert int(re_job["resume_priority"]) == 1
+
 
 
 
