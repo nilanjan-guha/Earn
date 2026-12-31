@@ -278,11 +278,12 @@ async def _run_autopilot_solve_batch(max_count: int = 2) -> int:
             if b.get("scam_risk") == "high":
                 return False
             allowed_sources = (
-                {"github_bounty", "bountyhub_bounty", "opire_bounty", "custom"}
+                {"github_bounty", "bountyhub_bounty", "algora_bounty", "opire_bounty", "custom"}
                 if orch.code_only_mode
                 else {
                     "github_bounty",
                     "bountyhub_bounty",
+                    "algora_bounty",
                     "opire_bounty",
                     "poidh_bounty",
                     "superteam_bounty",
@@ -300,8 +301,8 @@ async def _run_autopilot_solve_batch(max_count: int = 2) -> int:
                 return False
             if orch.code_only_mode and float(b.get("estimated_inr") or 0) <= 0:
                 return False
-            # Engine A Escrow-Only Mode: solve strictly verified escrowed bounties (Opire / BountyHub / LEGIT_ESCROWED)
-            if orch.escrow_only_mode and b.get("source") not in {"bountyhub_bounty", "opire_bounty"} and b.get("legit_status") != "LEGIT_ESCROWED":
+            # Engine A Escrow-Only Mode: solve strictly verified escrowed bounties (Opire / BountyHub / Algora / LEGIT_ESCROWED)
+            if orch.escrow_only_mode and b.get("source") not in {"bountyhub_bounty", "algora_bounty", "opire_bounty"} and b.get("legit_status") != "LEGIT_ESCROWED":
                 return False
             # Allow Crypto, INR, AND escrowed USD->INR rails (BountyHub/Opire/Algora/GitHub)
             if b.get("chain_match") not in {"matched", "check", "usd_inr_rail"}:
@@ -606,7 +607,9 @@ async def _continuous_solver_loop() -> None:
                 empty_cycles += 1
                 healed_one = False
                 for fb in list_jobs(status="failed", source="all", limit=60):
-                    if fb.get("source") not in {"bountyhub_bounty", "opire_bounty", "github_bounty"}:
+                    if fb.get("source") not in {"bountyhub_bounty", "algora_bounty", "opire_bounty", "github_bounty"}:
+                        continue
+                    if orch.escrow_only_mode and fb.get("source") not in {"bountyhub_bounty", "algora_bounty", "opire_bounty"} and fb.get("legit_status") != "LEGIT_ESCROWED":
                         continue
                     if fb.get("legit_status") in {"FAKE_OR_MIRROR", "CROWDED", "UNFUNDED_OR_CLAIM_FIRST"}:
                         continue
@@ -619,17 +622,37 @@ async def _continuous_solver_loop() -> None:
                         log_event(f"Auto-Healer requeued failed bounty '{fb['title'][:48]}' for surgical retry.", level="action", source="autopilot")
                         healed_one = True
                         break
+                if not healed_one:
+                    # Also upgrade 1 low-score (<70) escrowed ready_for_review bounty that hasn't hit 3 retries yet
+                    for wb in list_jobs(status="ready_for_review", source="all", limit=60):
+                        if wb.get("source") not in {"bountyhub_bounty", "algora_bounty", "opire_bounty"} and wb.get("legit_status") != "LEGIT_ESCROWED":
+                            continue
+                        if wb.get("legit_status") in {"FAKE_OR_MIRROR", "CROWDED", "UNFUNDED_OR_CLAIM_FIRST"}:
+                            continue
+                        if is_giant_monorepo(str(wb.get("company") or "")) or float(wb.get("estimated_inr") or 0) <= 0:
+                            continue
+                        if int(wb.get("retry_count") or 0) >= 3:
+                            continue
+                        ags = get_agents_for_bounty(wb["id"])
+                        if not ags or any("/pull/" in str(a.get("pr_compare_url") or "") for a in ags):
+                            continue
+                        if max(int(a.get("review_score") or 0) for a in ags) < 70:
+                            update_job(wb["id"], {"status": "discovered", "retry_count": int(wb.get("retry_count") or 0) + 1, "resume_priority": 1})
+                            log_event(f"Auto-Upgrader queued low-score escrowed bounty '{wb['title'][:48]}' for frontier re-solve.", level="action", source="autopilot")
+                            healed_one = True
+                            break
                 if healed_one:
                     await asyncio.sleep(5.0)
                     continue
                 if orch.auto_scan_enabled:
                     log_event(
-                        f"Solver queue hit 0 — triggering deep-page scout scan #{empty_cycles} immediately for fresh code bounties...",
+                        f"Solver queue hit 0 — triggering deep-page scout scan #{empty_cycles} for fresh escrowed bounties...",
                         level="info",
                         source="autopilot",
                     )
                     await _trigger_bounty_scan()
-                    await asyncio.sleep(10.0)
+                    # Gentle backoff when all currently open escrowed bounties are already solved so we respect GitHub limits
+                    await asyncio.sleep(15.0 if empty_cycles <= 2 else 60.0)
                     continue
         except Exception as exc:
             log_event(f"Continuous solver loop note: {exc}", level="warn", source="autopilot")
@@ -1929,7 +1952,7 @@ async def auto_heal_all_endpoint():
     for b in list_jobs(status="failed", source="all", limit=80):
         if len(healed_ids) >= 3:
             break
-        if b.get("source") not in {"bountyhub_bounty", "opire_bounty", "github_bounty"}:
+        if b.get("source") not in {"bountyhub_bounty", "algora_bounty", "opire_bounty", "github_bounty"}:
             continue
         if b.get("legit_status") in {"FAKE_OR_MIRROR", "CROWDED", "UNFUNDED_OR_CLAIM_FIRST"}:
             continue

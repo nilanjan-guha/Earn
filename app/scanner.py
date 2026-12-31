@@ -551,9 +551,9 @@ def detect_currency_network_and_payout(
             "payout_instructions": f"COINDCX CHAIN MATCHED (ETH ERC-20): {eth_addr}. Verify Ethereum mainnet!",
         }
 
-    if source in {"bountyhub_bounty", "opire_bounty"} or (
+    if source in {"bountyhub_bounty", "algora_bounty", "opire_bounty"} or (
         source == "github_bounty"
-        and any(k in blob for k in ("bountyhub.dev", "opire.dev", "polar.sh", "issuehunt.io", "stripe", "paypal"))
+        and any(k in blob for k in ("bountyhub.dev", "algora.io", "opire.dev", "polar.sh", "issuehunt.io", "stripe", "paypal"))
     ) or (source == "github_bounty" and re.search(r"\$\s*\d+", header_blob)):
         rail = (cfg.get("usd_payout_rail") or "stripe_connect").strip()
         rail_label = "PayPal India → Bank INR" if rail == "paypal_india" else "Stripe Connect → Indian Bank INR"
@@ -1019,8 +1019,9 @@ async def _fetch_algora_bounties(client: httpx.AsyncClient, skills: list[str]) -
 
     gh_headers: dict[str, str] = {"Accept": "application/vnd.github+json", **get_github_auth_header()}
     queries = [
-        ('is:issue is:open is:unlocked label:"💎 Bounty"', "updated"),
-        ('is:issue is:open is:unlocked "algora.io" "/attempt"', "created"),
+        ('is:issue is:open is:unlocked label:"💎 Bounty" comments:0..8 no:assignee', "updated"),
+        ('is:issue is:open is:unlocked "algora.io" comments:0..6 no:assignee', "updated"),
+        ('is:issue is:open is:unlocked "algora.io" "/attempt" no:assignee', "created"),
     ]
     bounties: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
@@ -1931,6 +1932,7 @@ async def run_bounty_scan(
     default_sources = (
         [
             "bountyhub_bounty",
+            "algora_bounty",
             "opire_bounty",
             "github_bounty",
             "rss",
@@ -1949,6 +1951,7 @@ async def run_bounty_scan(
         if include_manual_portals
         else [
             "bountyhub_bounty",
+            "algora_bounty",
             "opire_bounty",
             "github_bounty",
             "rss",

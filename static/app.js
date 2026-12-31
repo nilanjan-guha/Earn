@@ -1977,7 +1977,13 @@ function render() {
 
     const visible = filtered.slice(0, 70);
     if (!visible.length) {
-      feed.innerHTML = `<div class="panel muted-text">No bounties match this filter. Click <strong>Scan All</strong> or switch tabs.</div>`;
+      if (activeView === "working") {
+        const escMode = Boolean(state?.scanner?.escrow_only_mode);
+        const livePrs = (state?.submitted_prs || []).length;
+        feed.innerHTML = `<div class="panel muted-text"><strong>0 actively coding right now</strong> — ${livePrs} live PR(s) are already submitted &amp; tracked. ${escMode ? "Escrow-Only mode is ON (solves fresh BountyHub / Algora / Opire escrowed drops). Click <strong>Scan All</strong> or turn <strong>Escrow-Only OFF</strong> in the top bar to also solve verified LIKELY_LEGIT GitHub bounties." : "Click <strong>Scan All</strong> or <strong>Solve Next</strong> to pull fresh bounties."}</div>`;
+      } else {
+        feed.innerHTML = `<div class="panel muted-text">No bounties match this filter. Click <strong>Scan All</strong> or switch tabs.</div>`;
+      }
     } else {
       feed.innerHTML = visible
         .map((b) => {
