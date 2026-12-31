@@ -107,7 +107,7 @@ function esc(str) {
 
 function safeUrl(raw) {
   const s = String(raw || "").trim();
-  return s.startsWith("https://") || s.startsWith("http://") ? s : "";
+  return s.startsWith("https://") || s.startsWith("http://") || s.startsWith("mailto:") || s.startsWith("/api/") ? s : "";
 }
 
 function toast(msg, ms = 3400) {
@@ -412,6 +412,10 @@ function renderHumanActionCenter(actions, scanner) {
               </div>
               <div class="action-group">
                 ${a.pr_url_copy ? `<button type="button" class="btn sm primary" data-copy-raw="${esc(a.pr_url_copy)}" data-copy-lbl="PR URL">1. Copy PR URL</button>` : ""}
+                ${a.pitch_copy ? `<button type="button" class="btn sm primary" data-copy-raw="${esc(a.pitch_copy)}" data-copy-lbl="Client Pitch">1. Copy Pitch</button>` : ""}
+                ${a.demo_url ? `<a class="btn sm" href="${esc(a.demo_url)}" target="_blank" rel="noopener noreferrer">2. Demo ↗</a>` : ""}
+                ${a.product_id ? `<a class="btn sm primary" href="/api/products/${esc(a.product_id)}/zip" target="_blank" rel="noopener noreferrer">1. ZIP</a>` : ""}
+                ${a.product_id ? `<button type="button" class="btn sm" data-copy-prod-listing="${esc(a.product_id)}">2. Copy Listing</button>` : ""}
                 ${a.has_kit && a.agent_id ? `<button type="button" class="btn sm primary" data-copy-kit="${esc(a.agent_id)}">1. Copy Kit</button>` : ""}
                 ${a.has_kit && a.agent_id ? `<a class="btn sm" href="/api/agents/${esc(a.agent_id)}/zip" target="_blank" rel="noopener noreferrer">ZIP</a>` : ""}
                 ${href ? `<a class="btn sm btn-blink ${isCrit ? "emerald" : ""}" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(a.cta || "Do This Now ↗")}</a>` : ""}
@@ -426,6 +430,18 @@ function renderHumanActionCenter(actions, scanner) {
 
   el.querySelectorAll("[data-copy-raw]").forEach((btn) => {
     btn.addEventListener("click", () => copyText(btn.dataset.copyRaw || "", btn.dataset.copyLbl || "URL"));
+  });
+
+  el.querySelectorAll("[data-copy-prod-listing]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        const res = await fetch(`/api/products/${encodeURIComponent(btn.dataset.copyProdListing || "")}/listing`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        await copyText(await res.text(), "Gumroad Listing Copy");
+      } catch (err) {
+        toast(`Listing copy error: ${err.message}`);
+      }
+    });
   });
 
   el.querySelectorAll("[data-copy-kit]").forEach((btn) => {
@@ -728,6 +744,192 @@ function renderEarningsTab() {
       }
     });
   }
+}
+
+function renderClientGigsTab() {
+  const box = document.getElementById("gigs-box");
+  const cntEl = document.getElementById("gigs-count");
+  const sumEl = document.getElementById("gigs-summary-line");
+  if (!box || !state) return;
+  const leads = Array.isArray(state.freelance_leads) ? state.freelance_leads : [];
+  const readyCnt = leads.filter((l) => l.status === "pitch_ready").length;
+  if (cntEl) cntEl.textContent = String(leads.length);
+  if (sumEl) {
+    sumEl.textContent = `${readyCnt} pitch+demo ready · ${leads.length} India-eligible dev leads`;
+  }
+  if (!leads.length) {
+    box.innerHTML = `<div class="panel muted-text">Click 'Scan Gigs' to pull live global remote/contract dev leads (HN founders, Remotive, RemoteOK, WWR), or '+ Paste Client Brief' to instantly generate a pitch &amp; live working demo!</div>`;
+    return;
+  }
+  box.innerHTML = leads
+    .map((l) => {
+      const hasPitch = Boolean(l.pitch_text);
+      const isReady = l.status === "pitch_ready";
+      const email = String(l.contact_email || "").trim();
+      const sendUrl = email ? `mailto:${email}?subject=${encodeURIComponent(l.pitch_subject || l.title)}` : safeUrl(l.url);
+      const skills = (Array.isArray(l.skills_matched) ? l.skills_matched : []).slice(0, 5).join(", ");
+      const stCls = l.status === "paid" ? "green" : isReady ? "amber" : l.status === "pitched" ? "violet" : "blue";
+      return `
+        <div class="intel-card ${isReady ? "card-needs-human" : ""}">
+          <div class="intel-title">
+            <span>${esc(l.company || l.source)} — ${esc(String(l.title || "").slice(0, 74))}</span>
+            <div class="badges">
+              <span class="pill green">${l.fit_score}% fit</span>
+              <span class="pill ${stCls}">${esc(l.status.toUpperCase())}</span>
+            </div>
+          </div>
+          <div class="intel-detail">${esc(l.budget_text || "")} ${l.estimated_inr > 0 ? `(${fmtInr(l.estimated_inr)})` : ""} · ${esc(skills || l.source)} ${email ? `· Direct Email: ${esc(email)}` : ""}</div>
+          ${hasPitch ? `<div class="lesson-line"><strong>AI Pitch:</strong> ${esc(String(l.pitch_text).slice(0, 220))}</div>` : ""}
+          <div class="card-actions">
+            <span class="repo-tag">${esc(l.demo_summary || l.source)}</span>
+            <div class="action-group">
+              ${!hasPitch ? `<button type="button" class="btn xs primary" data-build-pitch="${esc(l.id)}">Build Pitch &amp; Demo</button>` : `<button type="button" class="btn xs primary" data-copy-lead-pitch="${esc(l.id)}">1. Copy Pitch</button>`}
+              ${l.demo_path ? `<a class="btn xs" href="/api/freelance/${esc(l.id)}/demo" target="_blank" rel="noopener noreferrer">2. Live Demo ↗</a>` : ""}
+              ${sendUrl ? `<a class="btn xs ${isReady ? "btn-blink emerald" : ""}" href="${esc(sendUrl)}" target="_blank" rel="noopener noreferrer">${email ? "Email Client ↗" : "Open Gig ↗"}</a>` : ""}
+              ${isReady ? `<button type="button" class="btn xs" data-lead-status="${esc(l.id)}" data-new-st="pitched">Sent &check;</button>` : ""}
+              ${l.status !== "paid" ? `<button type="button" class="btn xs emerald" data-lead-paid="${esc(l.id)}">Paid ₹</button>` : `<span class="pill green">PAID &check;</span>`}
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  box.querySelectorAll("[data-build-pitch]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      btn.textContent = "Building...";
+      try {
+        await api(`/api/freelance/${encodeURIComponent(btn.dataset.buildPitch || "")}/pitch`, { method: "POST" });
+        toast("Pitch & interactive HTML demo ready!");
+        await refresh();
+      } catch (err) {
+        toast(`Pitch build error: ${err.message}`, 4500);
+        btn.disabled = false;
+        btn.textContent = "Build Pitch & Demo";
+      }
+    });
+  });
+
+  box.querySelectorAll("[data-copy-lead-pitch]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const lead = leads.find((x) => x.id === btn.dataset.copyLeadPitch);
+      copyText(lead?.pitch_text || "", "4-line Client Pitch");
+    });
+  });
+
+  box.querySelectorAll("[data-lead-status]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await api(`/api/freelance/${encodeURIComponent(btn.dataset.leadStatus || "")}/status`, {
+        method: "POST",
+        body: JSON.stringify({ status: btn.dataset.newSt || "pitched" }),
+      });
+      toast("Client gig status updated!");
+      await refresh();
+    });
+  });
+
+  box.querySelectorAll("[data-lead-paid]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const raw = prompt("Enter confirmed INR ₹ received from this client (UPI / PayPal -> Bank):", "10000");
+      if (!raw) return;
+      const amt = Number(raw);
+      if (!Number.isFinite(amt) || amt <= 0) return toast("Enter valid INR amount");
+      await api(`/api/freelance/${encodeURIComponent(btn.dataset.leadPaid || "")}/status`, {
+        method: "POST",
+        body: JSON.stringify({ status: "paid", paid_amount_inr: amt }),
+      });
+      toast(`Recorded verified ₹${amt} client gig earning!`);
+      await refresh();
+    });
+  });
+}
+
+function renderProductsTab() {
+  const box = document.getElementById("products-box");
+  const cntEl = document.getElementById("products-count");
+  const sumEl = document.getElementById("products-summary-line");
+  if (!box || !state) return;
+  const prods = Array.isArray(state.digital_products) ? state.digital_products : [];
+  const totalRev = prods.reduce((s, p) => s + Number(p.revenue_inr || 0), 0);
+  const totalSales = prods.reduce((s, p) => s + Number(p.sales_count || 0), 0);
+  if (cntEl) cntEl.textContent = String(prods.length);
+  if (sumEl) {
+    sumEl.textContent = `${prods.length} ship-ready tool(s) · ${totalSales} sales · ${fmtInr(totalRev)} revenue`;
+  }
+  if (!prods.length) {
+    box.innerHTML = `<div class="panel muted-text">No micro-products built yet. Click '+ AI Build Product' above!</div>`;
+    return;
+  }
+  box.innerHTML = prods
+    .map((p) => {
+      const isBuilt = p.status === "built";
+      const storeHref = safeUrl(p.store_url);
+      return `
+        <div class="intel-card ${isBuilt ? "card-needs-human" : "has-funds"}">
+          <div class="intel-title">
+            <span>${esc(p.name)}</span>
+            <div class="badges">
+              <span class="pill green">₹${Math.round(p.price_inr)} / $${Math.round(p.price_usd)}</span>
+              <span class="pill ${isBuilt ? "amber" : "green"}">${isBuilt ? "READY TO UPLOAD" : "PUBLISHED ✓"}</span>
+            </div>
+          </div>
+          <div class="intel-detail">${esc(p.tagline || "")}</div>
+          <div class="lesson-line">Sales: <strong>${p.sales_count || 0}</strong> · Verified Revenue: <strong>${fmtInr(p.revenue_inr || 0)}</strong> ${storeHref ? `· <a href="${esc(storeHref)}" target="_blank" rel="noopener noreferrer">Live Store ↗</a>` : ""}</div>
+          <div class="card-actions">
+            <div class="action-group">
+              <a class="btn xs primary" href="/api/products/${esc(p.id)}/preview" target="_blank" rel="noopener noreferrer">Live Preview ↗</a>
+              <a class="btn xs" href="/api/products/${esc(p.id)}/zip" target="_blank" rel="noopener noreferrer">Download ZIP</a>
+              <button type="button" class="btn xs" data-copy-prod-text="/api/products/${esc(p.id)}/listing" data-copy-lbl="Gumroad Listing">Copy Listing</button>
+              <button type="button" class="btn xs" data-copy-prod-text="/api/products/${esc(p.id)}/launch-posts" data-copy-lbl="Launch Posts">Copy Launch Posts</button>
+              ${isBuilt ? `<button type="button" class="btn xs btn-blink emerald" data-pub-prod="${esc(p.id)}">Mark Published ✓</button>` : ""}
+              <button type="button" class="btn xs emerald" data-sale-prod="${esc(p.id)}" data-sale-def="${Math.round(p.price_inr)}">+ Log Sale ₹</button>
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  box.querySelectorAll("[data-copy-prod-text]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        const res = await fetch(btn.dataset.copyProdText || "");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        await copyText(await res.text(), btn.dataset.copyLbl || "Copy");
+      } catch (err) {
+        toast(`Error: ${err.message}`);
+      }
+    });
+  });
+
+  box.querySelectorAll("[data-pub-prod]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const storeUrl = prompt("Paste your live Gumroad / Topmate / Razorpay link (or leave blank to mark published):", "https://");
+      if (storeUrl === null) return;
+      await api(`/api/products/${encodeURIComponent(btn.dataset.pubProd || "")}/publish`, {
+        method: "POST",
+        body: JSON.stringify({ store_url: storeUrl.trim() === "https://" ? "" : storeUrl.trim() }),
+      });
+      toast("Product marked PUBLISHED — stopped blinking!");
+      await refresh();
+    });
+  });
+
+  box.querySelectorAll("[data-sale-prod]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const raw = prompt("Enter verified INR ₹ received from this sale:", btn.dataset.saleDef || "299");
+      if (!raw) return;
+      const amt = Number(raw);
+      if (!Number.isFinite(amt) || amt <= 0) return toast("Enter valid INR amount");
+      await api(`/api/products/${encodeURIComponent(btn.dataset.saleProd || "")}/sale`, {
+        method: "POST",
+        body: JSON.stringify({ amount_inr: amt, note: "Verified Gumroad/Topmate/UPI sale" }),
+      });
+      toast(`Recorded verified ₹${amt} product sale!`);
+      await refresh();
+    });
+  });
 }
 
 function renderFailedTab() {
@@ -1081,6 +1283,14 @@ function render() {
     autoClaimTxt.textContent = scanner.auto_claim_comment_enabled
       ? `Auto-Claim: ON (${scanner.daily_claims_posted || 0})`
       : "Auto-Claim: OFF";
+  }
+
+  const escBtn = document.getElementById("btn-escrow-toggle");
+  const escTxt = document.getElementById("escrow-text");
+  if (escBtn && escTxt) {
+    const on = Boolean(scanner.escrow_only_mode);
+    escBtn.className = `pill ${on ? "green" : "amber"} clickable`;
+    escTxt.textContent = on ? "Escrow-Only: ON" : "Escrow-Only: OFF";
   }
 
   const statusChip = document.getElementById("live-status-line");
@@ -1762,6 +1972,8 @@ function render() {
 
   // Right pane tabs
   renderEarningsTab();
+  renderClientGigsTab();
+  renderProductsTab();
   renderFailedTab();
   renderLogs(logs);
   renderSourcesAndModelsTab();
@@ -1886,12 +2098,103 @@ document.querySelectorAll(".tab-btn").forEach((btn) => {
       b.setAttribute("aria-selected", on ? "true" : "false");
     });
     document.getElementById("panel-earnings")?.classList.toggle("hidden", activeTab !== "earnings");
+    document.getElementById("panel-gigs")?.classList.toggle("hidden", activeTab !== "gigs");
+    document.getElementById("panel-products")?.classList.toggle("hidden", activeTab !== "products");
     document.getElementById("panel-failed")?.classList.toggle("hidden", activeTab !== "failed");
     document.getElementById("panel-logs")?.classList.toggle("hidden", activeTab !== "logs");
     document.getElementById("panel-models")?.classList.toggle("hidden", activeTab !== "models");
     document.getElementById("panel-memory")?.classList.toggle("hidden", activeTab !== "memory");
     document.getElementById("log-tools-wrap")?.classList.toggle("hidden", activeTab !== "logs");
   });
+});
+
+document.getElementById("btn-escrow-toggle")?.addEventListener("click", async () => {
+  const next = !state?.scanner?.escrow_only_mode;
+  await api("/api/autopilot/config", {
+    method: "POST",
+    body: JSON.stringify({ escrow_only_mode: next }),
+  });
+  toast(next ? "Engine A Escrow-Only ON (Opire / BountyHub / Verified Escrow only)" : "Escrow-Only OFF (all GitHub code bounties)");
+  await refresh();
+});
+
+document.getElementById("btn-scan-gigs")?.addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  btn.textContent = "Scanning...";
+  try {
+    const res = await api("/api/freelance/scan", { method: "POST" });
+    toast(`Found ${res.added || 0} new client gig(s) · prepared ${res.pitches_prepared || 0} pitch+demo!`);
+    await refresh();
+  } catch (err) {
+    toast(`Gig scan error: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Scan Gigs";
+  }
+});
+
+document.getElementById("btn-toggle-add-gig")?.addEventListener("click", () => {
+  document.getElementById("add-gig-form")?.classList.toggle("hidden");
+});
+
+document.getElementById("add-gig-form")?.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const btn = document.getElementById("btn-submit-gig");
+  if (btn) { btn.disabled = true; btn.textContent = "Building Pitch & Demo..."; }
+  try {
+    const contactRaw = String(document.getElementById("gig-email")?.value || "").trim();
+    const isEmail = contactRaw.includes("@") && !contactRaw.startsWith("http");
+    await api("/api/freelance/add", {
+      method: "POST",
+      body: JSON.stringify({
+        title: String(document.getElementById("gig-title")?.value || "").trim(),
+        company: String(document.getElementById("gig-company")?.value || "").trim(),
+        budget_text: String(document.getElementById("gig-budget")?.value || "").trim() || "Negotiable",
+        contact_email: isEmail ? contactRaw : "",
+        url: isEmail ? "" : contactRaw,
+        description: String(document.getElementById("gig-desc")?.value || "").trim(),
+      }),
+    });
+    document.getElementById("add-gig-form")?.reset();
+    document.getElementById("add-gig-form")?.classList.add("hidden");
+    toast("Client Pitch + Live Working Demo built & blinking at top!");
+    await refresh();
+  } catch (err) {
+    toast(`Error: ${err.message}`, 4500);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "Build Pitch & Demo"; }
+  }
+});
+
+document.getElementById("btn-toggle-new-prod")?.addEventListener("click", () => {
+  document.getElementById("new-prod-form")?.classList.toggle("hidden");
+});
+
+document.getElementById("new-prod-form")?.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const btn = document.getElementById("btn-submit-prod");
+  if (btn) { btn.disabled = true; btn.textContent = "Building ZIP..."; }
+  try {
+    const inr = Number(document.getElementById("prod-price-inr")?.value || 299);
+    await api("/api/products/generate", {
+      method: "POST",
+      body: JSON.stringify({
+        name: String(document.getElementById("prod-name")?.value || "").trim(),
+        idea: String(document.getElementById("prod-idea")?.value || "").trim(),
+        price_inr: inr,
+        price_usd: Math.max(5, Math.round(inr / 35)),
+      }),
+    });
+    document.getElementById("new-prod-form")?.reset();
+    document.getElementById("new-prod-form")?.classList.add("hidden");
+    toast("New offline micro-product + ZIP + Gumroad copy built!");
+    await refresh();
+  } catch (err) {
+    toast(`Product build error: ${err.message}`, 4500);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "Build & Package ZIP"; }
+  }
 });
 
 document.getElementById("btn-auto-heal-all")?.addEventListener("click", async (e) => {

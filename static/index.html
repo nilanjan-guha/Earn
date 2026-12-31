@@ -31,8 +31,11 @@
       <button id="btn-autoclaim-toggle" type="button" class="pill clickable" title="Auto-post /attempt or /try on eligible escrowed GitHub issues">
         <span id="autoclaim-text">Auto-Claim: OFF</span>
       </button>
+      <button id="btn-escrow-toggle" type="button" class="pill green clickable" title="Engine A: Focus solving & Auto-PR strictly on verified escrowed bounties (Opire / BountyHub / LEGIT_ESCROWED)">
+        <span id="escrow-text">Escrow-Only: ON</span>
+      </button>
       <button id="btn-scan-now" type="button" class="btn sm">Scan All</button>
-      <button id="btn-next-batch" type="button" class="btn primary sm">Solve 3</button>
+      <button id="btn-next-batch" type="button" class="btn primary sm">Solve 2</button>
       <button id="btn-sync-tracker" type="button" class="btn sm">Sync 8-Chain</button>
       <button id="btn-notify-toggle" type="button" class="btn sm" title="Enable desktop popup notifications when your 1 click is needed">🔔 Alerts</button>
       <button id="btn-open-settings" type="button" class="btn sm">Settings</button>
@@ -139,10 +142,12 @@
         <div class="pane-head">
           <div class="tab-bar" role="tablist">
             <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="earnings">Earnings &amp; PRs</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="gigs">Client Gigs (<span id="gigs-count">0</span>)</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="products">Products (<span id="products-count">0</span>)</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="failed">Failed (<span id="failed-count">0</span>)</button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="logs">Live Log (<span id="log-count">0</span>)</button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="models">Sources &amp; AI</button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="memory">Evolution</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="logs">Log (<span id="log-count">0</span>)</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="models">AI</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="memory">Evo</button>
           </div>
           <div id="log-tools-wrap" class="log-tools hidden">
             <button id="btn-autoscroll" type="button" class="btn xs active-toggle" title="Toggle auto-scroll to newest log">Pin Top</button>
@@ -152,6 +157,51 @@
 
         <div id="panel-earnings" class="intel-body scroll-pane">
           <div id="earnings-box" class="intel-stack"></div>
+        </div>
+
+        <div id="panel-gigs" class="intel-body hidden scroll-pane">
+          <div class="wallet-top">
+            <span id="gigs-summary-line" class="kpi-sub">Engine B: Live Global Dev Gigs + Auto-Pitch &amp; Live Demo</span>
+            <div class="action-group">
+              <button id="btn-scan-gigs" type="button" class="btn xs primary">Scan Gigs</button>
+              <button id="btn-toggle-add-gig" type="button" class="btn xs emerald">+ Paste Client Brief</button>
+            </div>
+          </div>
+          <form id="add-gig-form" class="intel-card hidden">
+            <div class="intel-title"><span>Paste Any Client Brief (Reddit / Upwork / X / WhatsApp)</span></div>
+            <div class="form-grid">
+              <input id="gig-title" type="text" class="search-input" placeholder="Project title (e.g. Build Next.js booking site)" required />
+              <input id="gig-company" type="text" class="search-input" placeholder="Client / Company name" />
+              <input id="gig-budget" type="text" class="search-input" placeholder="Budget (e.g. ₹15,000 or $250)" />
+              <input id="gig-email" type="text" class="search-input" placeholder="Client email or post URL" />
+            </div>
+            <textarea id="gig-desc" class="search-input full" rows="3" placeholder="Paste the client's requirements — AI will instantly draft your 4-line pitch AND build a live working HTML demo!" required></textarea>
+            <div class="card-actions">
+              <span class="muted-text">Auto-generates pitch + interactive prototype</span>
+              <button type="submit" id="btn-submit-gig" class="btn xs emerald">Build Pitch &amp; Demo</button>
+            </div>
+          </form>
+          <div id="gigs-box" class="intel-stack"></div>
+        </div>
+
+        <div id="panel-products" class="intel-body hidden scroll-pane">
+          <div class="wallet-top">
+            <span id="products-summary-line" class="kpi-sub">Engine C: Offline Sellable Micro-Products (Gumroad / Topmate / UPI)</span>
+            <button id="btn-toggle-new-prod" type="button" class="btn xs emerald">+ AI Build Product</button>
+          </div>
+          <form id="new-prod-form" class="intel-card hidden">
+            <div class="intel-title"><span>AI Micro-Product Factory — Build, Package ZIP &amp; Sales Copy</span></div>
+            <div class="form-grid">
+              <input id="prod-name" type="text" class="search-input" placeholder="Product name (e.g. Freelance Tax Estimator Pro)" required />
+              <input id="prod-price-inr" type="number" class="search-input" value="299" min="49" placeholder="Price INR (₹)" />
+            </div>
+            <textarea id="prod-idea" class="search-input full" rows="3" placeholder="Describe what the offline micro-tool does — AI builds the single-file app, buyer ZIP, Gumroad listing, and launch posts!" required></textarea>
+            <div class="card-actions">
+              <span class="muted-text">100% offline HTML/JS product + ZIP</span>
+              <button type="submit" id="btn-submit-prod" class="btn xs primary">Build &amp; Package ZIP</button>
+            </div>
+          </form>
+          <div id="products-box" class="intel-stack"></div>
         </div>
 
         <div id="panel-failed" class="intel-body hidden scroll-pane">

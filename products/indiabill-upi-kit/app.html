@@ -1,0 +1,645 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>IndiaBill Pro v1.0 — Offline GST &amp; UPI QR Invoice Studio</title>
+<style>
+  :root {
+    --bg: #f1f5f9;
+    --surface: #ffffff;
+    --ink: #0f172a;
+    --muted: #64748b;
+    --border: #e2e8f0;
+    --accent: #0f766e;
+    --accent-dark: #115e59;
+    --emerald: #059669;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+  }
+  .topbar {
+    background: #0f172a;
+    color: #fff;
+    padding: 12px 22px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .brand { font-weight: 800; font-size: 16px; letter-spacing: -0.02em; }
+  .brand span { color: #2dd4bf; }
+  .bar-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .btn {
+    border: 1px solid #334155;
+    background: #1e293b;
+    color: #fff;
+    padding: 7px 13px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .btn:hover { background: #334155; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); }
+  .btn.primary:hover { background: var(--accent-dark); }
+  .btn.emerald { background: var(--emerald); border-color: var(--emerald); }
+  .btn.light { background: #fff; color: var(--ink); border-color: #cbd5e1; }
+  .btn.sm { padding: 5px 9px; font-size: 12px; }
+  .layout {
+    max-width: 1280px;
+    margin: 20px auto;
+    padding: 0 16px 40px;
+    display: grid;
+    grid-template-columns: 420px 1fr;
+    gap: 20px;
+    align-items: start;
+  }
+  @media (max-width: 980px) { .layout { grid-template-columns: 1fr; } }
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 18px;
+    box-shadow: 0 6px 20px rgba(15, 23, 42, 0.04);
+  }
+  .panel h2 { margin: 0 0 12px; font-size: 15px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+  .field label { font-size: 11.5px; font-weight: 600; color: var(--muted); }
+  .field input, .field select, .field textarea {
+    padding: 8px 10px;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    font-size: 13px;
+    font-family: inherit;
+    width: 100%;
+  }
+  .item-row {
+    display: grid;
+    grid-template-columns: 1.8fr 0.7fr 0.9fr 28px;
+    gap: 6px;
+    margin-bottom: 6px;
+    align-items: center;
+  }
+  .item-row input { padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 12.5px; }
+  .del-btn {
+    border: none;
+    background: #fee2e2;
+    color: #b91c1c;
+    border-radius: 6px;
+    height: 28px;
+    cursor: pointer;
+    font-weight: 700;
+  }
+  .history-list { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto; }
+  .hist-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 7px 9px;
+    background: #f8fafc;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 12px;
+  }
+  /* Executive A4 Invoice Preview */
+  .invoice-sheet {
+    background: #fff;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 34px;
+    box-shadow: 0 12px 32px rgba(15, 23, 42, 0.06);
+  }
+  .inv-head {
+    display: flex;
+    justify-content: space-between;
+    gap: 16px;
+    border-bottom: 2px solid #0f172a;
+    padding-bottom: 18px;
+    margin-bottom: 20px;
+  }
+  .inv-title { font-size: 26px; font-weight: 800; letter-spacing: -0.02em; margin: 0 0 4px; color: #0f172a; }
+  .inv-badge {
+    display: inline-block;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: #ccfbf1;
+    color: #115e59;
+    font-size: 11.5px;
+    font-weight: 700;
+  }
+  .inv-meta { text-align: right; font-size: 13px; color: var(--muted); line-height: 1.55; }
+  .inv-parties { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-bottom: 22px; font-size: 13px; }
+  .party-box { background: #f8fafc; border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .party-label { font-size: 11px; text-transform: uppercase; font-weight: 700; color: var(--muted); margin-bottom: 4px; }
+  table.inv-table { width: 100%; border-collapse: collapse; margin-bottom: 18px; font-size: 13.5px; }
+  table.inv-table th {
+    text-align: left;
+    background: #f1f5f9;
+    padding: 10px;
+    font-size: 11.5px;
+    text-transform: uppercase;
+    color: #475569;
+    border-bottom: 1px solid #cbd5e1;
+  }
+  table.inv-table td { padding: 10px; border-bottom: 1px solid var(--border); }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .inv-bottom {
+    display: grid;
+    grid-template-columns: 1fr 270px;
+    gap: 20px;
+    align-items: start;
+    margin-top: 12px;
+  }
+  @media (max-width: 720px) { .inv-bottom, .inv-parties { grid-template-columns: 1fr; } }
+  .upi-card {
+    display: flex;
+    gap: 16px;
+    align-items: center;
+    background: #f0fdfa;
+    border: 1px solid #99f6e4;
+    border-radius: 12px;
+    padding: 14px;
+  }
+  #qr-canvas { background: #fff; padding: 6px; border-radius: 8px; border: 1px solid #cbd5e1; }
+  .upi-id-pill {
+    display: inline-block;
+    font-family: ui-monospace, SFMono-Regular, monospace;
+    font-weight: 700;
+    font-size: 14px;
+    background: #fff;
+    padding: 4px 9px;
+    border-radius: 6px;
+    border: 1px solid #99f6e4;
+    margin: 4px 0;
+  }
+  .totals-box { background: #f8fafc; border: 1px solid var(--border); border-radius: 12px; padding: 14px; font-size: 13.5px; }
+  .tot-row { display: flex; justify-content: space-between; margin-bottom: 7px; }
+  .tot-grand {
+    border-top: 2px solid #0f172a;
+    padding-top: 8px;
+    margin-top: 8px;
+    font-size: 17px;
+    font-weight: 800;
+    color: #0f172a;
+  }
+  .inv-notes { margin-top: 18px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--border); padding-top: 12px; }
+  @media print {
+    body { background: #fff; }
+    .no-print { display: none !important; }
+    .layout { display: block; margin: 0; padding: 0; max-width: none; }
+    .invoice-sheet { border: none; box-shadow: none; padding: 8px; }
+  }
+</style>
+</head>
+<body>
+  <header class="topbar no-print">
+    <div class="brand">IndiaBill <span>Pro</span> v1.0 · Offline GST &amp; UPI QR Invoice Studio</div>
+    <div class="bar-actions">
+      <button type="button" class="btn primary" id="btn-save-print">Save &amp; Print PDF</button>
+      <button type="button" class="btn emerald" id="btn-whatsapp">WhatsApp Reminder</button>
+      <button type="button" class="btn" id="btn-copy-upi-link">Copy UPI Link</button>
+      <button type="button" class="btn" id="btn-export-csv">Export CSV (CA/ITR)</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="panel no-print">
+      <h2>1. Your Business &amp; UPI Details</h2>
+      <div class="grid2">
+        <div class="field"><label>Your Name / Studio</label><input id="seller-name" value="Nilanjan Guha" /></div>
+        <div class="field"><label>UPI ID (GPay/PhonePe/Paytm)</label><input id="seller-upi" value="yourname@okaxis" /></div>
+      </div>
+      <div class="grid2">
+        <div class="field"><label>GSTIN (Optional)</label><input id="seller-gst" placeholder="Leave blank if Non-GST" /></div>
+        <div class="field"><label>Phone / Email</label><input id="seller-contact" placeholder="+91 98xxx / email" /></div>
+      </div>
+
+      <h2>2. Client &amp; Invoice Meta</h2>
+      <div class="grid2">
+        <div class="field"><label>Client Name / Company</label><input id="client-name" value="Acme Digital Pvt Ltd" /></div>
+        <div class="field"><label>Client WhatsApp (with 91)</label><input id="client-phone" placeholder="919876543210" /></div>
+      </div>
+      <div class="grid2">
+        <div class="field"><label>Invoice #</label><input id="inv-no" value="INV-2026-001" /></div>
+        <div class="field"><label>Invoice Date</label><input id="inv-date" type="date" /></div>
+      </div>
+      <div class="grid2">
+        <div class="field">
+          <label>Tax Mode</label>
+          <select id="tax-mode">
+            <option value="none">Non-GST Freelance (0%)</option>
+            <option value="cgst_sgst">Intra-State GST (CGST + SGST)</option>
+            <option value="igst">Inter-State GST (IGST)</option>
+          </select>
+        </div>
+        <div class="field"><label>GST Rate (%)</label><input id="gst-rate" type="number" value="18" min="0" max="28" /></div>
+      </div>
+
+      <h2>3. Line Items</h2>
+      <div id="items-editor"></div>
+      <button type="button" class="btn light sm" id="btn-add-item">+ Add Line Item</button>
+
+      <div class="field" style="margin-top:12px">
+        <label>Notes / Bank / SAC Code</label>
+        <textarea id="inv-notes" rows="2">SAC 998314 (IT Consulting & Software Development). Thank you for your business!</textarea>
+      </div>
+
+      <h2>Saved Invoice Log (<span id="hist-count">0</span>)</h2>
+      <div id="history-list" class="history-list"></div>
+    </section>
+
+    <section class="invoice-sheet" id="invoice-preview">
+      <div class="inv-head">
+        <div>
+          <span class="inv-badge" id="p-tax-badge">FREELANCE INVOICE</span>
+          <h1 class="inv-title" id="p-seller-name">Nilanjan Guha</h1>
+          <div style="font-size:12.5px;color:#64748b" id="p-seller-sub"></div>
+        </div>
+        <div class="inv-meta">
+          <div><strong>Invoice #:</strong> <span id="p-inv-no">INV-2026-001</span></div>
+          <div><strong>Date:</strong> <span id="p-inv-date"></span></div>
+          <div><strong>Currency:</strong> INR (₹)</div>
+        </div>
+      </div>
+
+      <div class="inv-parties">
+        <div class="party-box">
+          <div class="party-label">Bill To</div>
+          <div style="font-weight:700;font-size:14.5px" id="p-client-name">Acme Digital Pvt Ltd</div>
+          <div style="color:#64748b;font-size:12.5px" id="p-client-phone"></div>
+        </div>
+        <div class="party-box">
+          <div class="party-label">Payment Mode</div>
+          <div style="font-weight:700">Instant UPI (Zero Fee)</div>
+          <div style="color:#64748b;font-size:12.5px">Scan QR using Google Pay, PhonePe, Paytm, or BHIM</div>
+        </div>
+      </div>
+
+      <table class="inv-table">
+        <thead>
+          <tr><th>Description</th><th class="num">Qty</th><th class="num">Rate (₹)</th><th class="num">Amount (₹)</th></tr>
+        </thead>
+        <tbody id="p-items-body"></tbody>
+      </table>
+
+      <div class="inv-bottom">
+        <div class="upi-card">
+          <canvas id="qr-canvas" width="150" height="150"></canvas>
+          <div>
+            <div style="font-weight:800;font-size:14px;color:#0f766e">Scan &amp; Pay via UPI</div>
+            <div class="upi-id-pill" id="p-upi-id">yourname@okaxis</div>
+            <div style="font-size:12px;color:#475569">Amount <strong id="p-upi-amt">₹0.00</strong> pre-filled automatically.</div>
+          </div>
+        </div>
+        <div class="totals-box">
+          <div class="tot-row"><span>Subtotal</span><strong id="p-sub">₹0.00</strong></div>
+          <div class="tot-row" id="row-cgst" style="display:none"><span id="lbl-cgst">CGST</span><span id="p-cgst">₹0.00</span></div>
+          <div class="tot-row" id="row-sgst" style="display:none"><span id="lbl-sgst">SGST</span><span id="p-sgst">₹0.00</span></div>
+          <div class="tot-row" id="row-igst" style="display:none"><span id="lbl-igst">IGST</span><span id="p-igst">₹0.00</span></div>
+          <div class="tot-row tot-grand"><span>Total Due</span><span id="p-grand">₹0.00</span></div>
+        </div>
+      </div>
+
+      <div class="inv-notes" id="p-notes"></div>
+    </section>
+  </main>
+
+<script>
+"use strict";
+// Compact standards-compliant QR Code Byte-Mode Encoder (Versions 1..10, ECC Level L, real GF(256) Reed-Solomon!)
+const QR = (() => {
+  const EXP = new Uint8Array(512), LOG = new Uint8Array(256);
+  for (let i = 0, x = 1; i < 255; i++) { EXP[i] = x; LOG[x] = i; x <<= 1; if (x & 256) x ^= 0x11d; }
+  for (let i = 255; i < 512; i++) EXP[i] = EXP[i - 255];
+  const mul = (a, b) => (a && b ? EXP[LOG[a] + LOG[b]] : 0);
+  const polyMul = (p, q) => {
+    const r = new Uint8Array(p.length + q.length - 1);
+    for (let i = 0; i < p.length; i++) for (let j = 0; j < q.length; j++) r[i + j] ^= mul(p[i], q[j]);
+    return r;
+  };
+  const rsGen = (deg) => {
+    let g = new Uint8Array([1]);
+    for (let i = 0; i < deg; i++) g = polyMul(g, new Uint8Array([1, EXP[i]]));
+    return g;
+  };
+  const rsEncode = (data, ecLen) => {
+    const gen = rsGen(ecLen), buf = new Uint8Array(data.length + ecLen);
+    buf.set(data);
+    for (let i = 0; i < data.length; i++) {
+      const f = buf[i];
+      if (f) for (let j = 0; j < gen.length; j++) buf[i + j] ^= mul(gen[j], f);
+    }
+    return buf.slice(data.length);
+  };
+  // Version specs for ECC Level L: [ver, totalCodewords, ecPerBlock, blocks1, data1, blocks2, data2, alignCoords]
+  const SPECS = [
+    [1, 26, 7, 1, 19, 0, 0, []],
+    [2, 44, 10, 1, 34, 0, 0, [6, 18]],
+    [3, 70, 15, 1, 55, 0, 0, [6, 22]],
+    [4, 100, 20, 1, 80, 0, 0, [6, 26]],
+    [5, 134, 26, 1, 108, 0, 0, [6, 30]],
+    [6, 172, 18, 2, 68, 0, 0, [6, 34]],
+    [7, 196, 20, 2, 78, 0, 0, [6, 22, 38]],
+    [8, 242, 24, 2, 97, 0, 0, [6, 24, 42]],
+    [9, 292, 30, 2, 116, 0, 0, [6, 26, 46]],
+    [10, 346, 18, 2, 68, 2, 69, [6, 28, 50]],
+  ];
+  const VER_INFO = { 7: 0x07c94, 8: 0x085bc, 9: 0x09a99, 10: 0x0a4d3 };
+
+  function makeMatrix(text) {
+    const bytes = new TextEncoder().encode(text);
+    const spec = SPECS.find((s) => (s[3] * s[4] + s[5] * s[6]) >= bytes.length + (s[0] >= 10 ? 3 : 2));
+    if (!spec) throw new Error("UPI string too long");
+    const [ver, , ecLen, b1, d1, b2, d2, align] = spec;
+    const totalData = b1 * d1 + b2 * d2;
+    const bits = [];
+    const pushBits = (val, n) => { for (let i = n - 1; i >= 0; i--) bits.push((val >> i) & 1); };
+    pushBits(0b0100, 4); // Byte mode
+    pushBits(bytes.length, ver >= 10 ? 16 : 8);
+    for (const b of bytes) pushBits(b, 8);
+    pushBits(0, Math.min(4, totalData * 8 - bits.length));
+    while (bits.length % 8) bits.push(0);
+    const data = [];
+    for (let i = 0; i < bits.length; i += 8) {
+      let v = 0; for (let j = 0; j < 8; j++) v = (v << 1) | bits[i + j]; data.push(v);
+    }
+    const pads = [0xec, 0x11];
+    for (let i = 0; data.length < totalData; i++) data.push(pads[i & 1]);
+
+    const blocks = [], ecs = [];
+    let pos = 0;
+    for (let i = 0; i < b1; i++) { const bl = new Uint8Array(data.slice(pos, pos + d1)); pos += d1; blocks.push(bl); ecs.push(rsEncode(bl, ecLen)); }
+    for (let i = 0; i < b2; i++) { const bl = new Uint8Array(data.slice(pos, pos + d2)); pos += d2; blocks.push(bl); ecs.push(rsEncode(bl, ecLen)); }
+
+    const codewords = [];
+    const maxD = Math.max(d1, d2);
+    for (let i = 0; i < maxD; i++) for (const bl of blocks) if (i < bl.length) codewords.push(bl[i]);
+    for (let i = 0; i < ecLen; i++) for (const ec of ecs) codewords.push(ec[i]);
+
+    const n = ver * 4 + 17;
+    const m = Array.from({ length: n }, () => new Int8Array(n)); // 0=empty, 1=white, 2=black
+    const isFunc = Array.from({ length: n }, () => new Uint8Array(n));
+    const setMod = (r, c, dark, fn = true) => {
+      if (r < 0 || c < 0 || r >= n || c >= n) return;
+      m[r][c] = dark ? 2 : 1;
+      if (fn) isFunc[r][c] = 1;
+    };
+    const drawFinder = (r0, c0) => {
+      for (let r = -1; r <= 7; r++) for (let c = -1; c <= 7; c++) {
+        const inside = r >= 0 && r <= 6 && c >= 0 && c <= 6;
+        const dark = inside && (r === 0 || r === 6 || c === 0 || c === 6 || (r >= 2 && r <= 4 && c >= 2 && c <= 4));
+        setMod(r0 + r, c0 + c, dark);
+      }
+    };
+    drawFinder(0, 0); drawFinder(0, n - 7); drawFinder(n - 7, 0);
+    for (let i = 8; i < n - 8; i++) { setMod(6, i, (i & 1) === 0); setMod(i, 6, (i & 1) === 0); }
+    for (const ar of align) for (const ac of align) {
+      if ((ar <= 8 && ac <= 8) || (ar <= 8 && ac >= n - 9) || (ar >= n - 9 && ac <= 8)) continue;
+      for (let r = -2; r <= 2; r++) for (let c = -2; c <= 2; c++) {
+        setMod(ar + r, ac + c, Math.max(Math.abs(r), Math.abs(c)) !== 1);
+      }
+    }
+    setMod(n - 8, 8, true);
+    // Reserve format areas
+    for (let i = 0; i < 9; i++) { if (!isFunc[8][i]) setMod(8, i, false); if (!isFunc[i][8]) setMod(i, 8, false); }
+    for (let i = 0; i < 8; i++) { setMod(8, n - 1 - i, false); setMod(n - 1 - i, 8, false); }
+    if (VER_INFO[ver]) {
+      const vi = VER_INFO[ver];
+      for (let i = 0; i < 18; i++) {
+        const bit = ((vi >> i) & 1) === 1;
+        setMod(Math.floor(i / 3), n - 11 + (i % 3), bit);
+        setMod(n - 11 + (i % 3), Math.floor(i / 3), bit);
+      }
+    }
+    // Place data bits with mask 0: (r + c) % 2 === 0
+    let bitIdx = 0, up = true;
+    for (let col = n - 1; col >= 1; col -= 2) {
+      if (col === 6) col--;
+      for (let i = 0; i < n; i++) {
+        const row = up ? n - 1 - i : i;
+        for (let dx = 0; dx < 2; dx++) {
+          const c = col - dx;
+          if (isFunc[row][c]) continue;
+          const cw = codewords[bitIdx >> 3] || 0;
+          let dark = ((cw >> (7 - (bitIdx & 7))) & 1) === 1;
+          if (((row + c) & 1) === 0) dark = !dark;
+          setMod(row, c, dark, false);
+          bitIdx++;
+        }
+      }
+      up = !up;
+    }
+    // Format info for ECC L (01) + Mask 0 (000) -> 0x77c4
+    const fmt = 0x77c4;
+    const coordsA = [[8,0],[8,1],[8,2],[8,3],[8,4],[8,5],[8,7],[8,8],[7,8],[5,8],[4,8],[3,8],[2,8],[1,8],[0,8]];
+    const coordsB = [[n-1,8],[n-2,8],[n-3,8],[n-4,8],[n-5,8],[n-6,8],[n-7,8],[8,n-8],[8,n-7],[8,n-6],[8,n-5],[8,n-4],[8,n-3],[8,n-2],[8,n-1]];
+    for (let i = 0; i < 15; i++) {
+      const bit = ((fmt >> (14 - i)) & 1) === 1;
+      setMod(coordsA[i][0], coordsA[i][1], bit);
+      setMod(coordsB[i][0], coordsB[i][1], bit);
+    }
+    return m;
+  }
+
+  function renderToCanvas(canvas, text) {
+    const m = makeMatrix(text);
+    const n = m.length, quiet = 4, scale = Math.max(2, Math.floor(150 / (n + quiet * 2)));
+    const sz = (n + quiet * 2) * scale;
+    canvas.width = sz; canvas.height = sz;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, sz, sz);
+    ctx.fillStyle = "#0f172a";
+    for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) {
+      if (m[r][c] === 2) ctx.fillRect((c + quiet) * scale, (r + quiet) * scale, scale, scale);
+    }
+  }
+  return { renderToCanvas };
+})();
+
+const STORAGE_KEY = "indiabill_pro_v1_state";
+let items = [
+  { desc: "Full-Stack Web & AI Automation Setup", qty: 1, rate: 12000 },
+  { desc: "API Integration & Testing", qty: 1, rate: 3000 },
+];
+let history = [];
+
+function fmtRs(n) {
+  return "₹" + Number(n || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function loadSaved() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return;
+    const data = JSON.parse(raw);
+    if (data.sellerName) document.getElementById("seller-name").value = data.sellerName;
+    if (data.sellerUpi) document.getElementById("seller-upi").value = data.sellerUpi;
+    if (data.sellerGst) document.getElementById("seller-gst").value = data.sellerGst;
+    if (data.sellerContact) document.getElementById("seller-contact").value = data.sellerContact;
+    if (Array.isArray(data.history)) history = data.history;
+  } catch {}
+}
+
+function persistProfile() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      sellerName: document.getElementById("seller-name").value,
+      sellerUpi: document.getElementById("seller-upi").value,
+      sellerGst: document.getElementById("seller-gst").value,
+      sellerContact: document.getElementById("seller-contact").value,
+      history: history.slice(0, 100),
+    }));
+  } catch {}
+}
+
+function buildUpiUri(grand) {
+  const pa = document.getElementById("seller-upi").value.trim();
+  const pn = document.getElementById("seller-name").value.trim() || "Merchant";
+  const tn = "Invoice " + (document.getElementById("inv-no").value.trim() || "001");
+  return `upi://pay?pa=${encodeURIComponent(pa)}&pn=${encodeURIComponent(pn)}&am=${grand.toFixed(2)}&cu=INR&tn=${encodeURIComponent(tn)}`;
+}
+
+function renderItemsEditor() {
+  const wrap = document.getElementById("items-editor");
+  wrap.innerHTML = items.map((it, idx) => `
+    <div class="item-row">
+      <input type="text" value="${it.desc.replace(/"/g, "&quot;")}" data-k="desc" data-i="${idx}" placeholder="Service / Item" />
+      <input type="number" value="${it.qty}" min="1" data-k="qty" data-i="${idx}" />
+      <input type="number" value="${it.rate}" min="0" data-k="rate" data-i="${idx}" />
+      <button type="button" class="del-btn" data-del="${idx}">×</button>
+    </div>
+  `).join("");
+  wrap.querySelectorAll("input").forEach((inp) => {
+    inp.addEventListener("input", () => {
+      const i = Number(inp.dataset.i), k = inp.dataset.k;
+      items[i][k] = k === "desc" ? inp.value : Number(inp.value || 0);
+      renderInvoice();
+    });
+  });
+  wrap.querySelectorAll("[data-del]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (items.length <= 1) return;
+      items.splice(Number(btn.dataset.del), 1);
+      renderItemsEditor();
+      renderInvoice();
+    });
+  });
+}
+
+function renderHistory() {
+  document.getElementById("hist-count").textContent = String(history.length);
+  const el = document.getElementById("history-list");
+  el.innerHTML = history.length
+    ? history.slice(0, 20).map((h) => `
+        <div class="hist-row">
+          <div><strong>${h.invNo}</strong> · ${h.client} (${h.date})</div>
+          <strong>${fmtRs(h.total)}</strong>
+        </div>
+      `).join("")
+    : `<div style="font-size:12px;color:#64748b">No saved invoices yet. Click Save &amp; Print PDF to record.</div>`;
+}
+
+function renderInvoice() {
+  const sName = document.getElementById("seller-name").value.trim() || "Your Name";
+  const sUpi = document.getElementById("seller-upi").value.trim() || "name@upi";
+  const sGst = document.getElementById("seller-gst").value.trim();
+  const sContact = document.getElementById("seller-contact").value.trim();
+  const cName = document.getElementById("client-name").value.trim() || "Client";
+  const cPhone = document.getElementById("client-phone").value.trim();
+  const invNo = document.getElementById("inv-no").value.trim() || "INV-001";
+  const invDate = document.getElementById("inv-date").value || new Date().toISOString().slice(0, 10);
+  const taxMode = document.getElementById("tax-mode").value;
+  const gstRate = Math.max(0, Number(document.getElementById("gst-rate").value || 0));
+
+  document.getElementById("p-tax-badge").textContent = taxMode === "none" ? "FREELANCE INVOICE" : "TAX INVOICE (GST)";
+  document.getElementById("p-seller-name").textContent = sName;
+  document.getElementById("p-seller-sub").textContent = [sGst ? `GSTIN: ${sGst}` : "", sContact].filter(Boolean).join(" · ");
+  document.getElementById("p-inv-no").textContent = invNo;
+  document.getElementById("p-inv-date").textContent = invDate;
+  document.getElementById("p-client-name").textContent = cName;
+  document.getElementById("p-client-phone").textContent = cPhone ? `WhatsApp: +${cPhone}` : "";
+  document.getElementById("p-notes").textContent = document.getElementById("inv-notes").value;
+
+  const sub = items.reduce((acc, it) => acc + Number(it.qty || 0) * Number(it.rate || 0), 0);
+  const taxAmt = taxMode === "none" ? 0 : (sub * gstRate) / 100;
+  const grand = sub + taxAmt;
+
+  document.getElementById("p-items-body").innerHTML = items.map((it) => `
+    <tr>
+      <td>${it.desc.replace(/</g, "&lt;")}</td>
+      <td class="num">${it.qty}</td>
+      <td class="num">${fmtRs(it.rate)}</td>
+      <td class="num"><strong>${fmtRs(it.qty * it.rate)}</strong></td>
+    </tr>
+  `).join("");
+
+  document.getElementById("p-sub").textContent = fmtRs(sub);
+  document.getElementById("row-cgst").style.display = taxMode === "cgst_sgst" ? "flex" : "none";
+  document.getElementById("row-sgst").style.display = taxMode === "cgst_sgst" ? "flex" : "none";
+  document.getElementById("row-igst").style.display = taxMode === "igst" ? "flex" : "none";
+  document.getElementById("lbl-cgst").textContent = `CGST (${gstRate / 2}%)`;
+  document.getElementById("lbl-sgst").textContent = `SGST (${gstRate / 2}%)`;
+  document.getElementById("lbl-igst").textContent = `IGST (${gstRate}%)`;
+  document.getElementById("p-cgst").textContent = fmtRs(taxAmt / 2);
+  document.getElementById("p-sgst").textContent = fmtRs(taxAmt / 2);
+  document.getElementById("p-igst").textContent = fmtRs(taxAmt);
+  document.getElementById("p-grand").textContent = fmtRs(grand);
+  document.getElementById("p-upi-id").textContent = sUpi;
+  document.getElementById("p-upi-amt").textContent = fmtRs(grand);
+
+  const uri = buildUpiUri(grand);
+  try { QR.renderToCanvas(document.getElementById("qr-canvas"), uri); } catch {}
+  persistProfile();
+  return { invNo, invDate, cName, cPhone, sub, taxAmt, grand, uri, sUpi };
+}
+
+document.getElementById("inv-date").value = new Date().toISOString().slice(0, 10);
+loadSaved();
+renderItemsEditor();
+renderHistory();
+renderInvoice();
+
+["seller-name","seller-upi","seller-gst","seller-contact","client-name","client-phone","inv-no","inv-date","tax-mode","gst-rate","inv-notes"].forEach((id) => {
+  document.getElementById(id).addEventListener("input", renderInvoice);
+});
+document.getElementById("btn-add-item").addEventListener("click", () => {
+  items.push({ desc: "Additional Deliverable", qty: 1, rate: 2500 });
+  renderItemsEditor();
+  renderInvoice();
+});
+document.getElementById("btn-save-print").addEventListener("click", () => {
+  const info = renderInvoice();
+  history.unshift({ invNo: info.invNo, date: info.invDate, client: info.cName, subtotal: info.sub, gst: info.taxAmt, total: info.grand });
+  persistProfile();
+  renderHistory();
+  window.print();
+});
+document.getElementById("btn-whatsapp").addEventListener("click", () => {
+  const info = renderInvoice();
+  const msg = `Hi ${info.cName}, sharing Invoice ${info.invNo} for ${fmtRs(info.grand)}. You can pay instantly via UPI ID: ${info.sUpi} (or click ${info.uri}). Thank you!`;
+  const phone = info.cPhone.replace(/\D/g, "");
+  window.open(`https://wa.me/${phone}?text=${encodeURIComponent(msg)}`, "_blank", "noopener,noreferrer");
+});
+document.getElementById("btn-copy-upi-link").addEventListener("click", async () => {
+  const info = renderInvoice();
+  try { await navigator.clipboard.writeText(info.uri); alert("Copied UPI payment link!"); } catch { prompt("Copy UPI link:", info.uri); }
+});
+document.getElementById("btn-export-csv").addEventListener("click", () => {
+  const rows = [["InvoiceNo","Date","Client","SubtotalINR","GSTINR","TotalINR"]];
+  history.forEach((h) => rows.push([h.invNo, h.date, `"${String(h.client).replace(/"/g, '""')}"`, h.subtotal, h.gst, h.total]));
+  const blob = new Blob([rows.map((r) => r.join(",")).join("\n")], { type: "text/csv" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "IndiaBill_Invoices_ITR.csv";
+  a.click();
+});
+</script>
+</body>
+</html>

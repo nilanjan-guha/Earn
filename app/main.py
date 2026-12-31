@@ -37,6 +37,7 @@ from app.config import (
     AGENTS_DIR,
     BASE_DIR,
     DELIVERABLES_DIR,
+    PRODUCTS_DIR,
     get_public_config,
     get_runtime_config,
     is_safe_public_http_url,
@@ -51,13 +52,17 @@ from app.db import (
     dismiss_human_action,
     get_agents_for_bounty,
     get_all_autopilot_settings,
+    get_digital_product,
+    get_freelance_lead,
     get_job,
     get_ledger_summary,
     get_model_leaderboard,
     get_spawned_agent,
     init_db,
     list_custom_feeds,
+    list_digital_products,
     list_dismissed_actions,
+    list_freelance_leads,
     list_jobs,
     list_knowledge_entries,
     list_logs,
@@ -75,9 +80,23 @@ from app.db import (
     recover_stale_jobs_and_agents,
     reset_stale_telemetry,
     set_autopilot_setting,
+    update_digital_product,
+    update_freelance_lead,
     update_job,
     upsert_discovered_job,
     utc_now,
+)
+from app.freelance import (
+    DEMOS_DIR,
+    add_manual_client_lead,
+    auto_prepare_top_leads,
+    build_pitch_and_demo_for_lead,
+    scan_freelance_leads,
+)
+from app.products import (
+    ensure_default_products,
+    generate_new_micro_product,
+    record_product_sale,
 )
 from app.prices import estimate_bounty_inr, fetch_live_inr_rates, get_cached_inr_rates
 from app.scanner import (
@@ -114,6 +133,7 @@ class OrchestratorState:
         self.auto_submit_pr_enabled: bool = True  # 10-gate autonomous PR submission (Critic >=85, legit verified)
         self.auto_claim_comment_enabled: bool = True  # Auto /try & /attempt on eligible escrowed GitHub issues + merged PR payout claims
         self.code_only_mode: bool = True  # Strictly autonomous coding bounties (BountyHub/Opire/GitHub PRs) — ZERO registration hackathons!
+        self.escrow_only_mode: bool = True  # Engine A: focus solving/Auto-PR strictly on verified escrowed bounties (Opire/BountyHub/LEGIT_ESCROWED)
         self.daily_pr_cap: int = 0  # 0 = UNLIMITED (no daily limit when running!)
         self.min_auto_pr_score: int = 85
         self.auto_spawned_count: int = 0
@@ -153,6 +173,7 @@ class OrchestratorState:
         self.auto_submit_pr_enabled = _b("auto_submit_pr_enabled", True)
         self.auto_claim_comment_enabled = _b("auto_claim_comment_enabled", True)
         self.code_only_mode = _b("code_only_mode", True)
+        self.escrow_only_mode = _b("escrow_only_mode", True)
         self.daily_pr_cap = _i("daily_pr_cap", 0, 0, 200)
         self.min_auto_pr_score = _i("min_auto_pr_score", 85, 70, 98)
         self.last_scan_at = str(saved.get("last_scan_at") or "")
@@ -244,6 +265,9 @@ async def _run_autopilot_solve_batch(max_count: int = 2) -> int:
             if orch.code_only_mode and is_giant_monorepo(str(b.get("company") or "")):
                 return False
             if orch.code_only_mode and float(b.get("estimated_inr") or 0) <= 0:
+                return False
+            # Engine A Escrow-Only Mode: solve strictly verified escrowed bounties (Opire / BountyHub / LEGIT_ESCROWED)
+            if orch.escrow_only_mode and b.get("source") not in {"bountyhub_bounty", "opire_bounty"} and b.get("legit_status") != "LEGIT_ESCROWED":
                 return False
             # Allow Crypto, INR, AND escrowed USD->INR rails (BountyHub/Opire/Algora/GitHub)
             if b.get("chain_match") not in {"matched", "check", "usd_inr_rail"}:
@@ -494,6 +518,12 @@ async def _trigger_bounty_scan(sources: list[str] | None = None) -> dict[str, An
         await reaudit_critic_offline_agents(max_count=2)
         upstream_res = await sync_upstream_bounty_statuses(max_checks=15)
         await _autonomous_post_sync_actions(upstream_res)
+        # Engine B: Auto-scan live freelance/client gigs & build pitches + interactive demos autonomously!
+        try:
+            await scan_freelance_leads()
+            await auto_prepare_top_leads(max_count=1)
+        except Exception as fexc:
+            log_event(f"Client Gig Scout note: {fexc}", level="info", source="freelance")
         await fetch_wallet_tracker(force=False)
         return res
     finally:
@@ -588,6 +618,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     reset_stale_telemetry()
     cleanup_agent_workspaces()
     _backfill_bounty_currencies()
+    ensure_default_products()
     all_now = list_jobs(status="all", source="all", limit=500)
     open_prs_now = sum(1 for a in list_spawned_agents(limit=100) if "/pull/" in str(a.get("pr_compare_url") or ""))
     ready_now = sum(1 for b in all_now if b.get("status") == "ready_for_review")
@@ -643,11 +674,16 @@ async def security_and_cache_middleware(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
-    is_invoice = request.url.path.endswith("/invoice")
-    style_src = "'self' 'unsafe-inline'" if is_invoice else "'self'"
+    is_demo = request.url.path.endswith("/demo")
+    is_product_preview = request.url.path.endswith("/preview")
+    is_standalone_preview = request.url.path.endswith("/invoice") or is_demo or is_product_preview
+    cdn_allow = " https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com" if is_demo else ""
+    style_src = f"'self' 'unsafe-inline'{cdn_allow}" if is_standalone_preview else "'self'"
+    script_src = f"'self' 'unsafe-inline'{cdn_allow}" if (is_demo or is_product_preview) else "'self'"
+    font_src = f"font-src 'self' data:{cdn_allow}; " if is_demo else ""
     response.headers["Content-Security-Policy"] = (
-        f"default-src 'self'; img-src 'self' data:; style-src {style_src}; "
-        "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+        f"default-src 'self'; img-src 'self' data: blob:; {font_src}style-src {style_src}; "
+        f"script-src {script_src}; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
     )
     if request.url.path == "/" or request.url.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-store, max-age=0"
@@ -707,8 +743,41 @@ class AutopilotConfigUpdate(BaseModel):
     auto_submit_pr_enabled: bool | None = None
     auto_claim_comment_enabled: bool | None = None
     code_only_mode: bool | None = None
+    escrow_only_mode: bool | None = None
     daily_pr_cap: int | None = None
     min_auto_pr_score: int | None = None
+
+
+class FreelanceLeadCreateRequest(BaseModel):
+    title: str = Field(..., min_length=3, max_length=160)
+    description: str = Field(..., min_length=8, max_length=5000)
+    company: str = ""
+    url: str = ""
+    contact_email: str = ""
+    budget_text: str = "₹10,000 / Negotiable"
+    estimated_inr: float = 0.0
+
+
+class FreelanceStatusRequest(BaseModel):
+    status: str
+    paid_amount_inr: float = 0.0
+    note: str = ""
+
+
+class ProductGenerateRequest(BaseModel):
+    name: str = Field(..., min_length=3, max_length=100)
+    idea: str = Field(..., min_length=10, max_length=2500)
+    price_inr: float = 299.0
+    price_usd: float = 9.0
+
+
+class ProductPublishRequest(BaseModel):
+    store_url: str = ""
+
+
+class ProductSaleRequest(BaseModel):
+    amount_inr: float = Field(..., gt=0)
+    note: str = ""
 
 
 class ScanRequest(BaseModel):
@@ -1155,6 +1224,63 @@ async def get_state(status: str = "all", source: str = "all"):
                         }
                     )
 
+    # Engine B Blinking Actions: Client Gigs with Pitch + Live Demo ready for 1-click send!
+    freelance_leads = list_freelance_leads(status="all", limit=60)
+    for lead in [l for l in freelance_leads if l.get("status") == "pitch_ready"][:3]:
+        akey = f"pitch:{lead['id']}"
+        if akey not in dismissed:
+            email = str(lead.get("contact_email") or "").strip()
+            subj = str(lead.get("pitch_subject") or f"Quick prototype for {lead.get('company')}")
+            pitch_txt = str(lead.get("pitch_text") or "")
+            send_href = (
+                f"mailto:{email}?subject={subj}"
+                if email
+                else str(lead.get("url") or "")
+            )
+            needs_your_click.append(
+                {
+                    "action_key": akey,
+                    "priority": 2,
+                    "urgency": "high",
+                    "kind": "SEND PITCH",
+                    "title": f"Client Gig Ready ({lead['fit_score']}% fit): {lead['company']} — {lead['title'][:46]}",
+                    "reason": f"AI wrote your 4-line human pitch & built a live working demo ({lead.get('budget_text', '')}). Copy pitch + send once to land fast UPI/PayPal cash!",
+                    "steps": ["Click '1. Copy Pitch'", "Preview '2. Demo ↗'", "Click 'Send Pitch ↗' & hit 'Done ✓'"],
+                    "url": send_href,
+                    "cta": "Email Client ↗" if email else "Open Client Post ↗",
+                    "pitch_copy": pitch_txt,
+                    "demo_url": f"/api/freelance/{lead['id']}/demo" if lead.get("demo_path") else "",
+                    "inr": float(lead.get("estimated_inr") or 0.0),
+                    "bounty_id": lead["id"],
+                    "agent_id": "",
+                    "has_kit": False,
+                }
+            )
+
+    # Engine C Blinking Actions: Ship-Ready Digital Micro-Products waiting for 1-time Gumroad/Topmate upload!
+    digital_products = list_digital_products(limit=20)
+    for prod in [p for p in digital_products if p.get("status") == "built"][:2]:
+        akey = f"prod:{prod['id']}"
+        if akey not in dismissed:
+            needs_your_click.append(
+                {
+                    "action_key": akey,
+                    "priority": 3,
+                    "urgency": "high",
+                    "kind": "PUBLISH PRODUCT",
+                    "title": f"Ready to Sell (₹{int(prod['price_inr'])} / ${int(prod['price_usd'])}): {prod['name'][:52]}",
+                    "reason": "Complete offline app, buyer ZIP, Gumroad listing copy & launch posts are ready! Upload ZIP once on Gumroad/Topmate to start earning directly without waiting on maintainers.",
+                    "steps": ["Click '1. Download ZIP'", "Click '2. Copy Listing'", "Click 'Upload on Gumroad ↗' & click 'Done ✓'"],
+                    "url": "https://app.gumroad.com/products/new",
+                    "cta": "Upload on Gumroad ↗",
+                    "product_id": prod["id"],
+                    "inr": float(prod.get("price_inr") or 299.0),
+                    "bounty_id": prod["id"],
+                    "agent_id": "",
+                    "has_kit": False,
+                }
+            )
+
     needs_your_click.sort(key=lambda x: (int(x.get("priority", 9)), -float(x.get("inr") or 0.0)))
 
     from app.browser_scout import is_obscura_available
@@ -1171,6 +1297,7 @@ async def get_state(status: str = "all", source: str = "all"):
             "auto_submit_pr_enabled": orch.auto_submit_pr_enabled,
             "auto_claim_comment_enabled": orch.auto_claim_comment_enabled,
             "code_only_mode": orch.code_only_mode,
+            "escrow_only_mode": orch.escrow_only_mode,
             "daily_pr_cap": orch.daily_pr_cap,
             "unlimited_mode": orch.daily_pr_cap == 0,
             "daily_prs_submitted": count_daily_actions("auto_pr_submit"),
@@ -1196,7 +1323,9 @@ async def get_state(status: str = "all", source: str = "all"):
         "submitted_prs": submitted_prs,
         "tracked_progress": tracked_progress[:30],
         "failed_diagnostics": failed_diagnostics[:30],
-        "needs_your_click": needs_your_click[:12],
+        "freelance_leads": freelance_leads,
+        "digital_products": digital_products,
+        "needs_your_click": needs_your_click[:14],
         "earnings_pipeline": {
             "verified_onchain_live_inr": float(wallet.get("total_onchain_inr") or 0.0),
             "verified_onchain_ledger_inr": float(ledger.get("verified_onchain_earnings_inr") or 0.0),
@@ -1306,6 +1435,16 @@ async def dismiss_action_endpoint(payload: ActionDismissRequest):
         tracked_stage = "cashout_done"
         set_autopilot_setting("last_cashout_confirmed_at", now)
         log_event("Tracked your click: CoinDCX crypto-to-bank withdrawal confirmed.", level="success", source="payout")
+    elif key.startswith("pitch:"):
+        lead_id = payload.bounty_id or key.split(":", 1)[1]
+        tracked_stage = "pitched"
+        update_freelance_lead(lead_id, {"status": "pitched"})
+        log_event(f"Tracked your click: Client pitch marked SENT ({lead_id}).", level="success", source="freelance")
+    elif key.startswith("prod:"):
+        prod_id = payload.bounty_id or key.split(":", 1)[1]
+        tracked_stage = "published"
+        update_digital_product(prod_id, {"status": "published"})
+        log_event(f"Tracked your click: Digital micro-product marked PUBLISHED ({prod_id}).", level="success", source="products")
 
     return {"ok": True, "action_key": key, "tracked_stage": tracked_stage}
 
@@ -1483,6 +1622,9 @@ async def update_autopilot_config(payload: AutopilotConfigUpdate):
         set_autopilot_setting("code_only_mode", "1" if payload.code_only_mode else "0")
         if orch.code_only_mode:
             purge_manual_portal_and_hackathon_jobs()
+    if payload.escrow_only_mode is not None:
+        orch.escrow_only_mode = payload.escrow_only_mode
+        set_autopilot_setting("escrow_only_mode", "1" if payload.escrow_only_mode else "0")
     if payload.daily_pr_cap is not None:
         orch.daily_pr_cap = max(0, min(200, int(payload.daily_pr_cap)))
         set_autopilot_setting("daily_pr_cap", str(orch.daily_pr_cap))
@@ -1503,6 +1645,7 @@ async def update_autopilot_config(payload: AutopilotConfigUpdate):
         "auto_submit_pr_enabled": orch.auto_submit_pr_enabled,
         "auto_claim_comment_enabled": orch.auto_claim_comment_enabled,
         "code_only_mode": orch.code_only_mode,
+        "escrow_only_mode": orch.escrow_only_mode,
         "daily_pr_cap": orch.daily_pr_cap,
         "min_auto_pr_score": orch.min_auto_pr_score,
     }
@@ -1940,3 +2083,160 @@ async def chat_endpoint(payload: ChatRequest):
         model_override=payload.model_override,
         reasoning_effort=payload.reasoning_effort,
     )
+
+
+# ---------- Engine B: Freelance / Client Gig Scout + Pitch + Demo Routes ----------
+
+@app.post("/api/freelance/scan")
+async def freelance_scan_now():
+    res = await scan_freelance_leads()
+    prepped = await auto_prepare_top_leads(max_count=2)
+    return {**res, "pitches_prepared": prepped}
+
+
+@app.post("/api/freelance/add")
+async def freelance_add_manual(payload: FreelanceLeadCreateRequest):
+    lead = add_manual_client_lead(
+        title=payload.title,
+        description=payload.description,
+        company=payload.company,
+        url=payload.url,
+        contact_email=payload.contact_email,
+        budget_text=payload.budget_text,
+        estimated_inr=payload.estimated_inr,
+    )
+    try:
+        lead = await build_pitch_and_demo_for_lead(lead["id"])
+    except Exception as exc:
+        log_event(f"Manual lead added; pitch/demo retry needed: {exc}", level="warn", source="freelance")
+    return {"ok": True, "lead": lead}
+
+
+@app.post("/api/freelance/{lead_id}/pitch")
+async def freelance_build_pitch(lead_id: str):
+    try:
+        lead = await build_pitch_and_demo_for_lead(lead_id)
+        return {"ok": True, "lead": lead}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/freelance/{lead_id}/demo", response_class=HTMLResponse)
+async def freelance_preview_demo(lead_id: str):
+    lead = get_freelance_lead(lead_id)
+    if not lead or not lead.get("demo_path"):
+        raise HTTPException(status_code=404, detail="Demo not generated yet")
+    cand = Path(str(lead["demo_path"])).resolve()
+    if not cand.is_relative_to(DEMOS_DIR.resolve()) or not cand.is_file():
+        raise HTTPException(status_code=404, detail="Demo file missing")
+    return HTMLResponse(cand.read_text(encoding="utf-8", errors="ignore"))
+
+
+@app.post("/api/freelance/{lead_id}/status")
+async def freelance_update_status(lead_id: str, payload: FreelanceStatusRequest):
+    if payload.status not in {"new", "pitch_ready", "pitched", "won", "paid", "skipped"}:
+        raise HTTPException(status_code=400, detail="Invalid lead status")
+    lead = get_freelance_lead(lead_id)
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    updates: dict[str, Any] = {"status": payload.status}
+    if payload.status == "paid":
+        amt = max(0.0, float(payload.paid_amount_inr or lead.get("estimated_inr") or 0))
+        updates["paid_amount_inr"] = amt
+        if amt > 0:
+            add_ledger_entry(
+                entry_type="client_earning",
+                amount_inr=amt,
+                note=payload.note or f"Client Gig Paid: {lead['company']} — {lead['title'][:45]}",
+                verification_source="manual_upi_confirmed",
+                currency="INR",
+            )
+            log_event(f"Recorded verified ₹{amt:,.2f} Client Gig earning ({lead['company']})!", level="success", source="freelance")
+    return {"ok": True, "lead": update_freelance_lead(lead_id, updates)}
+
+
+# ---------- Engine C: Digital Micro-Product Factory Routes ----------
+
+@app.get("/api/products")
+async def products_list():
+    return {"products": list_digital_products(limit=30)}
+
+
+@app.post("/api/products/generate")
+async def products_generate(payload: ProductGenerateRequest):
+    try:
+        prod = await generate_new_micro_product(
+            name=payload.name,
+            idea=payload.idea,
+            price_inr=payload.price_inr,
+            price_usd=payload.price_usd,
+        )
+        return {"ok": True, "product": prod}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/products/{product_id}/preview", response_class=HTMLResponse)
+async def products_preview(product_id: str):
+    prod = get_digital_product(product_id)
+    if not prod or not prod.get("preview_file"):
+        raise HTTPException(status_code=404, detail="Product preview not found")
+    cand = Path(str(prod["preview_file"])).resolve()
+    if not cand.is_relative_to(PRODUCTS_DIR.resolve()) or not cand.is_file():
+        raise HTTPException(status_code=404, detail="Product HTML missing")
+    return HTMLResponse(cand.read_text(encoding="utf-8", errors="ignore"))
+
+
+@app.get("/api/products/{product_id}/zip")
+async def products_download_zip(product_id: str):
+    prod = get_digital_product(product_id)
+    if not prod or not prod.get("bundle_zip_path"):
+        raise HTTPException(status_code=404, detail="Product ZIP not found")
+    cand = Path(str(prod["bundle_zip_path"])).resolve()
+    if not cand.is_relative_to(PRODUCTS_DIR.resolve()) or not cand.is_file():
+        raise HTTPException(status_code=404, detail="Product ZIP missing")
+    return FileResponse(cand, filename=cand.name, media_type="application/zip")
+
+
+@app.get("/api/products/{product_id}/listing", response_class=PlainTextResponse)
+async def products_get_listing(product_id: str):
+    prod = get_digital_product(product_id)
+    if not prod or not prod.get("listing_md_path"):
+        raise HTTPException(status_code=404, detail="Listing copy not found")
+    cand = Path(str(prod["listing_md_path"])).resolve()
+    if not cand.is_relative_to(PRODUCTS_DIR.resolve()) or not cand.is_file():
+        raise HTTPException(status_code=404, detail="Listing file missing")
+    return PlainTextResponse(cand.read_text(encoding="utf-8", errors="ignore"))
+
+
+@app.get("/api/products/{product_id}/launch-posts", response_class=PlainTextResponse)
+async def products_get_launch_posts(product_id: str):
+    prod = get_digital_product(product_id)
+    if not prod or not prod.get("launch_md_path"):
+        raise HTTPException(status_code=404, detail="Launch posts not found")
+    cand = Path(str(prod["launch_md_path"])).resolve()
+    if not cand.is_relative_to(PRODUCTS_DIR.resolve()) or not cand.is_file():
+        raise HTTPException(status_code=404, detail="Launch file missing")
+    return PlainTextResponse(cand.read_text(encoding="utf-8", errors="ignore"))
+
+
+@app.post("/api/products/{product_id}/publish")
+async def products_mark_published(product_id: str, payload: ProductPublishRequest):
+    prod = get_digital_product(product_id)
+    if not prod:
+        raise HTTPException(status_code=404, detail="Product not found")
+    dismiss_human_action(f"prod:{prod['id']}")
+    updated = update_digital_product(prod["id"], {"status": "published", "store_url": payload.store_url.strip()[:300]})
+    log_event(f"Product '{prod['name'][:40]}' marked PUBLISHED ({payload.store_url.strip() or 'store live'})!", level="success", source="products")
+    return {"ok": True, "product": updated}
+
+
+@app.post("/api/products/{product_id}/sale")
+async def products_log_sale(product_id: str, payload: ProductSaleRequest):
+    try:
+        updated = record_product_sale(product_id, payload.amount_inr, payload.note)
+        return {"ok": True, "product": updated}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

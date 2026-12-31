@@ -719,13 +719,16 @@ def _get_adaptive_model_scores() -> dict[tuple[str, str], tuple[int, float]]:
     return _telemetry_cache
 
 
-def _apply_adaptive_telemetry_order(plan: list[tuple[str, str]]) -> list[tuple[str, str]]:
+def _apply_adaptive_telemetry_order(plan: list[tuple[str, str]], task_mode: str = "standard") -> list[tuple[str, str]]:
     """
     Use live Critic telemetry to reorder auto-routed models:
+    - Never reorder `fast_triage` (speed-first tasks should stay on fast lite models).
     - Proven strong models (runs >= 2, avg_score >= 70) move to the front.
-    - Untested or middling models stay in the middle preserving original order.
-    - Chronically weak models (runs >= 2, avg_score < 45) are demoted to the back.
+    - Only demote truly broken models (runs >= 5, syntax_pass_pct < 20, avg_score < 10)
+      so high-quota Gemini Flash-Lite models aren't unfairly pushed behind slow 60s+ fallbacks.
     """
+    if (task_mode or "").lower().strip() == "fast_triage":
+        return plan
     scores = _get_adaptive_model_scores()
     if not scores:
         return plan
@@ -741,7 +744,7 @@ def _apply_adaptive_telemetry_order(plan: list[tuple[str, str]]) -> list[tuple[s
         meta = scores.get((item[0].lower(), item[1]))
         if meta and meta[0] >= 2:
             runs, avg_score = meta
-            if avg_score < 45.0:
+            if runs >= 5 and avg_score < 10.0:
                 weak.append(item)
             elif avg_score >= 70.0:
                 strong.append((-avg_score, idx, item))
@@ -768,7 +771,7 @@ async def generate_ai_response(
     effort = reasoning_effort or cfg["abliteration_reasoning_effort"] or "low"
     plan = _build_route_plan(task_mode, provider_override, model_override, cfg)
     if (provider_override or "auto").lower().strip() == "auto":
-        plan = _apply_adaptive_telemetry_order(plan)
+        plan = _apply_adaptive_telemetry_order(plan, task_mode=task_mode)
     # Skip cooled-down (429/402/404/503) models in 0ms for EVERY call so we never stall behind a rate-limited provider!
     active_plan = [p for p in plan if not _model_in_cooldown(p[0], p[1])]
     if active_plan:

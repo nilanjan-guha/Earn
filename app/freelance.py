@@ -1,0 +1,586 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import html
+import json
+import re
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from app.ai_router import generate_ai_response
+from app.config import DELIVERABLES_DIR, get_runtime_config
+from app.db import (
+    get_freelance_lead,
+    list_freelance_leads,
+    log_event,
+    update_freelance_lead,
+    upsert_freelance_lead,
+)
+from app.prices import estimate_bounty_inr, get_cached_inr_rates
+
+DEMOS_DIR = DELIVERABLES_DIR / "demos"
+DEMOS_DIR.mkdir(parents=True, exist_ok=True)
+
+EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}")
+HTML_TAG_RE = re.compile(r"<[^>]+>")
+BUDGET_RE = re.compile(
+    r"(?:₹\s*[\d,]+(?:\s*-\s*₹?\s*[\d,]+)?|\$\s*[\d,]+(?:k)?(?:\s*-\s*\$?\s*[\d,]+(?:k)?)?(?:/hr|/h|/month|/mo)?|\b\d+(?:,\d+)*\s*(?:usd|inr|usdc)\b)",
+    re.IGNORECASE,
+)
+
+DISALLOWED_GEO_PATTERNS = (
+    "us only",
+    "u.s. only",
+    "usa only",
+    "united states only",
+    "us remote",
+    "remote (us)",
+    "remote - us",
+    "onsite",
+    "on-site",
+    "in-person",
+    "in person",
+    "uk only",
+    "eu only",
+    "europe only",
+    "canada only",
+    "security clearance",
+    "us citizen",
+    "work authorization in the us",
+    "must be based in the us",
+    "americas only",
+)
+
+NON_DEV_TITLE_PATTERNS = (
+    "copywriter",
+    "content writer",
+    "technical writer",
+    "sales",
+    "account executive",
+    "business development",
+    "recruiter",
+    "talent acquisition",
+    "marketing",
+    "growth marketer",
+    "customer support",
+    "customer success",
+    "engagement specialist",
+    "compliance",
+    "legal counsel",
+    "paralegal",
+    "human resources",
+    "people ops",
+    "bookkeeper",
+    "accountant",
+    "financial analyst",
+    "executive assistant",
+    "virtual assistant",
+    "video editor",
+    "graphic designer",
+    "social media",
+    "seo specialist",
+    "project manager",
+    "scrum master",
+    "operations manager",
+    "clinical",
+    "nurse",
+    "therapist",
+    "tutor",
+    "applications closed",
+    "position filled",
+    "no longer hiring",
+    "seeking work",
+    "looking for work",
+    "available for hire",
+    "freelancer looking",
+)
+
+TECH_KEYWORDS = (
+    "python", "typescript", "javascript", "react", "nextjs", "next.js", "node", "nodejs",
+    "fastapi", "django", "flask", "automation", "scraper", "scraping", "bot", "ai", "llm",
+    "agent", "rag", "api", "full-stack", "fullstack", "backend", "frontend", "web",
+    "saas", "chrome extension", "solidity", "web3", "go", "golang", "rust", "playwright",
+    "dashboard", "integration", "webhook", "workflow", "n8n",
+)
+
+
+def _strip_html(raw: str, max_len: int = 2400) -> str:
+    txt = html.unescape(HTML_TAG_RE.sub(" ", raw or ""))
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return txt[:max_len]
+
+
+def _make_lead_id(source: str, unique_key: str) -> str:
+    digest = hashlib.sha256(f"{source}:{unique_key}".encode("utf-8")).hexdigest()[:14]
+    return f"lead_{digest}"
+
+
+def _is_india_eligible(text: str) -> bool:
+    low = (text or "").lower()
+    if any(p in low for p in DISALLOWED_GEO_PATTERNS):
+        return False
+    return True
+
+
+def _is_dev_role(title: str) -> bool:
+    low = (title or "").lower()
+    if any(p in low for p in NON_DEV_TITLE_PATTERNS):
+        return False
+    return True
+
+
+def _extract_emails(text: str) -> list[str]:
+    norm = re.sub(r"\s*(?:\[at\]|\(at\)|\sat\s)\s*", "@", text or "", flags=re.IGNORECASE)
+    norm = re.sub(r"\s*(?:\[dot\]|\(dot\))\s*", ".", norm, flags=re.IGNORECASE)
+    found = EMAIL_RE.findall(norm)
+    return [e for e in found if not e.lower().endswith((".png", ".jpg", ".svg", ".webp"))]
+
+
+def _score_lead(title: str, desc: str, skills: list[str], has_email: bool, is_contract: bool, has_budget: bool) -> tuple[int, list[str]]:
+    if not _is_dev_role(title):
+        return 0, []
+    blob = f"{title} {desc[:1600]}".lower()
+    matched: list[str] = []
+    for s in dict.fromkeys(skills + list(TECH_KEYWORDS)):
+        tok = s.strip().lower()
+        if not tok:
+            continue
+        if len(tok) <= 4:
+            if re.search(rf"\b{re.escape(tok)}\b", blob):
+                matched.append(s)
+        elif tok in blob:
+            matched.append(s)
+        if len(matched) >= 8:
+            break
+    if not matched:
+        return 0, []
+    score = 42 + min(28, len(matched) * 6)
+    if is_contract:
+        score += 14
+    if has_email:
+        score += 12
+    if has_budget:
+        score += 8
+    if any(w in blob for w in ("worldwide", "anywhere", "global", "async", "india", "gmt", "ist")):
+        score += 6
+    return min(99, score), matched
+
+
+async def _fetch_hn_hiring_leads(client: httpx.AsyncClient, skills: list[str]) -> list[dict[str, Any]]:
+    """Fetch India/Global remote & contract developer leads with direct founder emails from latest Ask HN: Who is hiring."""
+    leads: list[dict[str, Any]] = []
+    try:
+        sr = await client.get(
+            "https://hn.algolia.com/api/v1/search_by_date?tags=story,author_whoishiring&query=Who+is+hiring&hitsPerPage=2"
+        )
+        if sr.status_code != 200:
+            return []
+        stories = sr.json().get("hits") or []
+        if not stories:
+            return []
+        sid = stories[0].get("objectID")
+        if not sid:
+            return []
+        cr = await client.get(
+            f"https://hn.algolia.com/api/v1/search_by_date?tags=comment,story_{sid}&query=REMOTE&hitsPerPage=50"
+        )
+        if cr.status_code != 200:
+            return []
+        for hit in cr.json().get("hits") or []:
+            oid = str(hit.get("objectID") or "").strip()
+            raw_txt = str(hit.get("comment_text") or "")
+            desc = _strip_html(raw_txt, 2200)
+            if not oid or len(desc) < 60:
+                continue
+            if not _is_india_eligible(desc):
+                continue
+            first_line = desc.split("  ")[0][:120].strip()
+            company = first_line.split("|")[0].strip()[:48] or str(hit.get("author") or "HN Startup")
+            emails = _extract_emails(desc)
+            email = emails[0] if emails else ""
+            is_contract = any(w in desc.lower() for w in ("contract", "freelance", "part-time", "consulting", "project"))
+            bm = BUDGET_RE.search(desc[:600])
+            budget = bm.group(0).strip() if bm else ("Contract / Hourly" if is_contract else "Direct Founder Role")
+            fit, matched = _score_lead(first_line, desc, skills, bool(email), is_contract, bool(bm))
+            if fit < 62:
+                continue
+            leads.append(
+                {
+                    "id": _make_lead_id("hn_hiring", oid),
+                    "source": "hn_hiring",
+                    "title": first_line[:110],
+                    "company": company,
+                    "author": str(hit.get("author") or ""),
+                    "url": f"https://news.ycombinator.com/item?id={oid}",
+                    "contact_email": email,
+                    "budget_text": budget,
+                    "skills_matched": matched,
+                    "fit_score": fit,
+                    "description": desc,
+                }
+            )
+    except Exception:
+        pass
+    return leads
+
+
+async def _fetch_remotive_leads(client: httpx.AsyncClient, skills: list[str]) -> list[dict[str, Any]]:
+    """Fetch live Worldwide / Contract software-dev leads from Remotive official public API."""
+    leads: list[dict[str, Any]] = []
+    try:
+        r = await client.get("https://remotive.com/api/remote-jobs?category=software-dev&limit=25")
+        if r.status_code != 200:
+            return []
+        for j in (r.json().get("jobs") or [])[:25]:
+            title = str(j.get("title") or "").strip()
+            url = str(j.get("url") or "").strip()
+            company = str(j.get("company_name") or "").strip()
+            loc = str(j.get("candidate_required_location") or "")
+            jtype = str(j.get("job_type") or "")
+            desc = _strip_html(str(j.get("description") or ""), 2200)
+            if not title or not url:
+                continue
+            if not _is_india_eligible(f"{loc} {title} {desc[:400]}"):
+                continue
+            is_contract = any(w in f"{jtype} {title} {desc[:400]}".lower() for w in ("contract", "freelance", "consultant"))
+            sal = str(j.get("salary") or "").strip()
+            bm = BUDGET_RE.search(sal or desc[:400])
+            budget = sal or (bm.group(0) if bm else ("Contract Remote" if is_contract else "Remote Dev"))
+            emails = _extract_emails(desc)
+            fit, matched = _score_lead(title, f"{loc} {desc}", skills, bool(emails), is_contract, bool(sal or bm))
+            if fit < 58:
+                continue
+            leads.append(
+                {
+                    "id": _make_lead_id("remotive", url),
+                    "source": "remotive",
+                    "title": f"{title} ({loc or 'Worldwide'})"[:120],
+                    "company": company or "Remotive Client",
+                    "author": company,
+                    "url": url,
+                    "contact_email": emails[0] if emails else "",
+                    "budget_text": budget[:50],
+                    "skills_matched": matched,
+                    "fit_score": fit,
+                    "description": desc,
+                }
+            )
+    except Exception:
+        pass
+    return leads
+
+
+async def _fetch_remoteok_leads(client: httpx.AsyncClient, skills: list[str]) -> list[dict[str, Any]]:
+    """Fetch live Worldwide / Contract dev & AI automation leads from RemoteOK public API."""
+    leads: list[dict[str, Any]] = []
+    try:
+        r = await client.get("https://remoteok.com/api")
+        if r.status_code != 200 or not isinstance(r.json(), list):
+            return []
+        for it in r.json()[1:45]:
+            if not isinstance(it, dict):
+                continue
+            title = str(it.get("position") or "").strip()
+            url = str(it.get("url") or it.get("apply_url") or "").strip()
+            company = str(it.get("company") or "").strip()
+            loc = str(it.get("location") or "")
+            tags = [str(t) for t in (it.get("tags") or []) if t]
+            desc = _strip_html(str(it.get("description") or ""), 2200)
+            if not title or not url:
+                continue
+            if not _is_india_eligible(f"{loc} {title} {desc[:400]}"):
+                continue
+            is_contract = any(w in f"{title} {' '.join(tags)} {desc[:400]}".lower() for w in ("contract", "freelance", "bounty", "ai", "automation"))
+            sal_min = it.get("salary_min") or 0
+            sal_max = it.get("salary_max") or 0
+            budget = f"${int(sal_min):,}–${int(sal_max):,}" if sal_min and sal_max else ("Worldwide Remote" if loc else "Remote Contract")
+            emails = _extract_emails(desc)
+            fit, matched = _score_lead(title, f"{' '.join(tags)} {desc}", skills, bool(emails), is_contract, bool(sal_min))
+            if fit < 62:
+                continue
+            leads.append(
+                {
+                    "id": _make_lead_id("remoteok", url),
+                    "source": "remoteok",
+                    "title": title[:120],
+                    "company": company or "RemoteOK",
+                    "author": company,
+                    "url": url,
+                    "contact_email": emails[0] if emails else "",
+                    "budget_text": budget,
+                    "skills_matched": matched,
+                    "fit_score": fit,
+                    "description": desc,
+                }
+            )
+    except Exception:
+        pass
+    return leads
+
+
+async def _fetch_wwr_leads(client: httpx.AsyncClient, skills: list[str]) -> list[dict[str, Any]]:
+    """Fetch live Worldwide / Contract programming leads from WeWorkRemotely official RSS."""
+    leads: list[dict[str, Any]] = []
+    try:
+        r = await client.get("https://weworkremotely.com/categories/remote-programming-jobs.rss")
+        if r.status_code != 200:
+            return []
+        raw_xml = r.text[:1_500_000]
+        if "<!doctype" in raw_xml.lower() or "<!entity" in raw_xml.lower():
+            return []
+        root = ET.fromstring(raw_xml)
+        for item in root.findall(".//item")[:20]:
+            title = (item.findtext("title") or "").strip()
+            link = (item.findtext("link") or "").strip()
+            desc = _strip_html(item.findtext("description") or "", 2200)
+            region = (item.findtext("region") or "").strip()
+            if not title or not link:
+                continue
+            if not _is_india_eligible(f"{region} {title} {desc[:400]}"):
+                continue
+            company = title.split(":")[0].strip()[:48] if ":" in title else "WWR Client"
+            is_contract = any(w in f"{title} {desc[:400]}".lower() for w in ("contract", "freelance", "project", "part-time"))
+            emails = _extract_emails(desc)
+            bm = BUDGET_RE.search(desc[:500])
+            fit, matched = _score_lead(title, f"{region} {desc}", skills, bool(emails), is_contract, bool(bm))
+            if fit < 60:
+                continue
+            leads.append(
+                {
+                    "id": _make_lead_id("wwr", link),
+                    "source": "wwr",
+                    "title": title[:120],
+                    "company": company,
+                    "author": company,
+                    "url": link,
+                    "contact_email": emails[0] if emails else "",
+                    "budget_text": bm.group(0) if bm else (region or "Worldwide Remote"),
+                    "skills_matched": matched,
+                    "fit_score": fit,
+                    "description": desc,
+                }
+            )
+    except Exception:
+        pass
+    return leads
+
+
+async def scan_freelance_leads() -> dict[str, Any]:
+    """Scan all 4 verified live public freelance/contract lead APIs in parallel and persist new India-eligible leads."""
+    t0 = time.perf_counter()
+    cfg = get_runtime_config()
+    skills = cfg["user_skills"]
+    rates_inr = (get_cached_inr_rates().get("rates_inr") or {})
+
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=6.0, read=14.0, write=6.0, pool=6.0),
+        follow_redirects=True,
+        headers={"User-Agent": "EarnClientScout/1.0 (Public API Reader)"},
+    ) as client:
+        results = await asyncio.gather(
+            _fetch_hn_hiring_leads(client, skills),
+            _fetch_remotive_leads(client, skills),
+            _fetch_remoteok_leads(client, skills),
+            _fetch_wwr_leads(client, skills),
+            return_exceptions=True,
+        )
+
+    fetched = 0
+    added = 0
+    for outcome in results:
+        if isinstance(outcome, BaseException):
+            continue
+        for lead in outcome:
+            fetched += 1
+            est = estimate_bounty_inr(str(lead.get("budget_text") or ""), "USD", rates_inr, title_fallback=lead.get("title", ""))
+            # Cap annual salary estimates so hourly/project gig estimates stay realistic in UI
+            if est > 1_500_000:
+                est = 0.0
+            lead["estimated_inr"] = est
+            if upsert_freelance_lead(lead):
+                added += 1
+
+    # Clean up any previously stored non-dev 'new' leads
+    for old in list_freelance_leads(status="new", limit=100):
+        if not _is_dev_role(old.get("title", "")):
+            update_freelance_lead(old["id"], {"status": "dismissed"})
+
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    log_event(
+        f"Client Gig Scout scanned 4 live feeds in {elapsed_ms}ms: {fetched} India-eligible dev leads checked, {added} new.",
+        level="success" if added else "info",
+        source="freelance",
+    )
+    return {"fetched": fetched, "added": added, "elapsed_ms": elapsed_ms}
+
+
+def add_manual_client_lead(
+    title: str,
+    description: str,
+    company: str = "",
+    url: str = "",
+    contact_email: str = "",
+    budget_text: str = "₹10,000 / Negotiable",
+    estimated_inr: float = 0.0,
+) -> dict[str, Any]:
+    cfg = get_runtime_config()
+    fit, matched = _score_lead(title, description, cfg["user_skills"], bool(contact_email), True, True)
+    lead_id = _make_lead_id("manual", f"{title}:{time.time()}")
+    rates = get_cached_inr_rates().get("rates_inr") or {}
+    est = estimated_inr or estimate_bounty_inr(budget_text, "INR" if "₹" in budget_text or "inr" in budget_text.lower() else "USD", rates)
+    upsert_freelance_lead(
+        {
+            "id": lead_id,
+            "source": "manual",
+            "title": title.strip()[:150],
+            "company": company.strip() or "Direct Client",
+            "author": company.strip() or "Client",
+            "url": url.strip(),
+            "contact_email": contact_email.strip(),
+            "budget_text": budget_text.strip() or "Negotiable",
+            "estimated_inr": float(est),
+            "skills_matched": matched or cfg["user_skills"][:5],
+            "fit_score": max(80, fit),
+            "description": description.strip()[:3000],
+            "status": "new",
+        }
+    )
+    return get_freelance_lead(lead_id) or {"id": lead_id}
+
+
+def _extract_html_from_response(raw: str, title: str, company: str, payee: str) -> str:
+    txt = (raw or "").strip()
+    m = re.search(r"```html\s*\r?\n([\s\S]*?)\r?\n```", txt, re.IGNORECASE)
+    if m and "<html" in m.group(1).lower():
+        return m.group(1).strip()
+    if "<!doctype html" in txt.lower() or "<html" in txt.lower():
+        idx = txt.lower().find("<!doctype")
+        if idx < 0:
+            idx = txt.lower().find("<html")
+        return txt[idx:].strip()
+    # Clean fallback interactive preview if model returned plain text
+    safe_t = html.escape(title[:90])
+    safe_c = html.escape(company[:60] or "Client")
+    safe_p = html.escape(payee or "Nilanjan Guha")
+    safe_notes = html.escape(txt[:1800])
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Live Prototype — {safe_t}</title>
+<style>body{{font-family:system-ui,sans-serif;background:#0b1120;color:#e2e8f0;margin:0;padding:32px}}
+.card{{max-width:760px;margin:0 auto;background:#111827;border:1px solid #1f2937;border-radius:14px;padding:28px}}
+h1{{margin:0 0 8px;color:#38bdf8;font-size:22px}} .badge{{display:inline-block;padding:4px 10px;border-radius:999px;background:#064e3b;color:#6ee7b7;font-size:12px;font-weight:700}}
+pre{{background:#030712;padding:16px;border-radius:10px;white-space:pre-wrap;line-height:1.5;font-size:13px;border:1px solid #1e293b}}</style>
+</head><body><div class="card"><span class="badge">Working Prototype by {safe_p}</span>
+<h1>{safe_t}</h1><p>Prepared for <strong>{safe_c}</strong></p><pre>{safe_notes}</pre></div></body></html>"""
+
+
+async def build_pitch_and_demo_for_lead(lead_id: str) -> dict[str, Any]:
+    """
+    Autonomous Pitch + Instant Working Demo Builder:
+    1. Crafts a concise 4-line human DM/email pitch (zero AI clichés).
+    2. Builds a standalone interactive HTML prototype tailored to the client's project so you stand out immediately.
+    3. Marks lead `pitch_ready` so the UI blinks `SEND PITCH` for your 1-click send!
+    """
+    lead = get_freelance_lead(lead_id)
+    if not lead:
+        raise ValueError("Lead not found")
+
+    cfg = get_runtime_config()
+    payee = cfg["user_payee_name"] or "Nilanjan Guha"
+    skills = cfg["user_skills_csv"]
+    title = lead["title"]
+    company = lead.get("company") or "your team"
+    desc = (lead.get("description") or "")[:2000]
+
+    pitch_prompt = (
+        f"Write a sharp, natural, 4-line freelance outreach message from {payee} (GitHub: @nilanjan-guha, stack: {skills}) "
+        f"for this client opportunity.\n"
+        f"Title: {title}\nCompany: {company}\nBudget: {lead.get('budget_text')}\n"
+        f"Details:\n<client_brief>\n{desc}\n</client_brief>\n\n"
+        "RULES:\n"
+        "- Sound 100% human, direct, senior, zero hype/AI clichés (NO 'thrilled', 'delve', 'game-changer', 'I hope this email finds you well').\n"
+        "- Mention 1 specific technical detail from their brief and note that you already built a quick working prototype/demo they can preview.\n"
+        "- Keep total pitch under 95 words.\n"
+        "Output ONLY valid JSON: {\"subject\": \"<concise 6-9 word subject>\", \"pitch\": \"<4-line plain text pitch>\", \"demo_summary\": \"<1 sentence describing the interactive mini-demo to build>\"}"
+    )
+
+    pitch_res = await generate_ai_response(
+        prompt=pitch_prompt,
+        system_instruction="You write concise, high-converting human engineering pitches. Output valid JSON only.",
+        task_mode="fast_triage",
+        temperature=0.35,
+    )
+    raw_p = pitch_res["text"].strip()
+    parsed: dict[str, Any] = {}
+    try:
+        m = re.search(r"\{[\s\S]*\}", raw_p)
+        if m:
+            parsed = json.loads(m.group(0))
+    except Exception:
+        pass
+    subject = str(parsed.get("subject") or f"Quick prototype for {company} — {title[:42]}").strip()[:120]
+    pitch_text = str(parsed.get("pitch") or raw_p).strip()[:1500]
+    demo_summary = str(parsed.get("demo_summary") or f"Interactive prototype for {title[:60]}").strip()[:200]
+
+    # Build a real standalone interactive HTML/JS mini-demo tailored to this client!
+    demo_prompt = (
+        f"Build a clean, self-contained, single-file interactive HTML5 + inline <style> CSS + vanilla JS prototype demo "
+        f"(STRICT: zero external CDN links, NO Tailwind CDN, NO FontAwesome, NO <script src='http...'>) "
+        f"for {company} demonstrating a working UI/workflow for: {title}.\n"
+        f"Demo Goal: {demo_summary}\n"
+        f"Client Context: {desc[:1200]}\n"
+        f"Footer credit: Built by {payee} (github.com/nilanjan-guha).\n"
+        "Make it genuinely interactive (real buttons, live calculator/preview/mock API response, dark modern UI, zero broken scripts). "
+        "Output ONLY the complete HTML inside ```html ... ```."
+    )
+    demo_res = await generate_ai_response(
+        prompt=demo_prompt,
+        system_instruction="You build crisp, bug-free, zero-dependency interactive HTML prototypes.",
+        task_mode="coding",
+        temperature=0.25,
+    )
+    demo_html = _extract_html_from_response(demo_res["text"], title, company, payee)
+    lead_demo_dir = DEMOS_DIR / lead_id
+    lead_demo_dir.mkdir(parents=True, exist_ok=True)
+    demo_file = lead_demo_dir / "demo.html"
+    demo_file.write_text(demo_html, encoding="utf-8")
+
+    updated = update_freelance_lead(
+        lead_id,
+        {
+            "status": "pitch_ready",
+            "pitch_subject": subject,
+            "pitch_text": pitch_text,
+            "demo_path": str(demo_file),
+            "demo_summary": demo_summary,
+        },
+    )
+    log_event(
+        f"Client Gig ready for 1-click SEND PITCH: '{title[:48]}' ({company}) + live demo built!",
+        level="success",
+        source="freelance",
+    )
+    return updated or {}
+
+
+async def auto_prepare_top_leads(max_count: int = 2) -> int:
+    """Autonomously generate pitches + interactive working demos for top new high-fit client leads (direct emails prioritized)."""
+    candidates = [
+        l for l in list_freelance_leads(status="new", limit=40)
+        if int(l.get("fit_score") or 0) >= 65 and _is_dev_role(l.get("title", ""))
+    ]
+    candidates.sort(key=lambda l: (1 if (l.get("contact_email") or "").strip() else 0, int(l.get("fit_score") or 0)), reverse=True)
+    candidates = candidates[:max_count]
+    built = 0
+    for lead in candidates:
+        try:
+            await build_pitch_and_demo_for_lead(lead["id"])
+            built += 1
+        except Exception as exc:
+            log_event(f"Auto-pitch skipped for '{lead['title'][:40]}': {exc}", level="warn", source="freelance")
+    return built

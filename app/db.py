@@ -196,6 +196,50 @@ def init_db() -> None:
                 action_key TEXT PRIMARY KEY,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS freelance_leads (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                title TEXT NOT NULL,
+                company TEXT DEFAULT '',
+                author TEXT DEFAULT '',
+                url TEXT DEFAULT '',
+                contact_email TEXT DEFAULT '',
+                budget_text TEXT DEFAULT '',
+                estimated_inr REAL DEFAULT 0,
+                skills_matched TEXT DEFAULT '[]',
+                fit_score INTEGER DEFAULT 0,
+                description TEXT DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'new',
+                pitch_text TEXT DEFAULT '',
+                pitch_subject TEXT DEFAULT '',
+                demo_path TEXT DEFAULT '',
+                demo_summary TEXT DEFAULT '',
+                paid_amount_inr REAL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS digital_products (
+                id TEXT PRIMARY KEY,
+                slug TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL,
+                tagline TEXT DEFAULT '',
+                price_inr REAL DEFAULT 299,
+                price_usd REAL DEFAULT 9,
+                category TEXT DEFAULT 'Micro-Tool',
+                status TEXT NOT NULL DEFAULT 'built',
+                product_dir TEXT DEFAULT '',
+                preview_file TEXT DEFAULT '',
+                bundle_zip_path TEXT DEFAULT '',
+                listing_md_path TEXT DEFAULT '',
+                launch_md_path TEXT DEFAULT '',
+                store_url TEXT DEFAULT '',
+                sales_count INTEGER DEFAULT 0,
+                revenue_inr REAL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
 
@@ -1213,3 +1257,210 @@ def list_dismissed_actions() -> set[str]:
     with get_conn() as conn:
         rows = conn.execute("SELECT action_key FROM dismissed_actions").fetchall()
     return {str(r["action_key"]) for r in rows}
+
+
+# ---------- Engine B: Freelance / Client Gig Leads ----------
+
+def _row_to_lead(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    try:
+        d["skills_matched"] = json.loads(d.get("skills_matched") or "[]")
+    except Exception:
+        d["skills_matched"] = []
+    return d
+
+
+def upsert_freelance_lead(lead: dict[str, Any]) -> bool:
+    now = utc_now()
+    with get_conn() as conn:
+        existing = conn.execute("SELECT id FROM freelance_leads WHERE id = ?", (lead["id"],)).fetchone()
+        if existing:
+            conn.execute(
+                """
+                UPDATE freelance_leads
+                SET fit_score = ?, budget_text = COALESCE(NULLIF(?, ''), budget_text),
+                    estimated_inr = CASE WHEN ? > 0 THEN ? ELSE estimated_inr END,
+                    contact_email = COALESCE(NULLIF(?, ''), contact_email),
+                    updated_at = ?
+                WHERE id = ? AND status = 'new'
+                """,
+                (
+                    int(lead.get("fit_score") or 50),
+                    lead.get("budget_text", ""),
+                    float(lead.get("estimated_inr") or 0),
+                    float(lead.get("estimated_inr") or 0),
+                    lead.get("contact_email", ""),
+                    now,
+                    lead["id"],
+                ),
+            )
+            return False
+        conn.execute(
+            """
+            INSERT INTO freelance_leads (
+                id, source, title, company, author, url, contact_email, budget_text,
+                estimated_inr, skills_matched, fit_score, description, status,
+                pitch_text, pitch_subject, demo_path, demo_summary, paid_amount_inr,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                lead["id"],
+                lead.get("source", "manual"),
+                lead.get("title", "Client Project"),
+                lead.get("company", ""),
+                lead.get("author", ""),
+                lead.get("url", ""),
+                lead.get("contact_email", ""),
+                lead.get("budget_text", "Negotiable"),
+                float(lead.get("estimated_inr") or 0),
+                json.dumps(lead.get("skills_matched") or []),
+                int(lead.get("fit_score") or 60),
+                lead.get("description", ""),
+                lead.get("status", "new"),
+                lead.get("pitch_text", ""),
+                lead.get("pitch_subject", ""),
+                lead.get("demo_path", ""),
+                lead.get("demo_summary", ""),
+                float(lead.get("paid_amount_inr") or 0),
+                now,
+                now,
+            ),
+        )
+    return True
+
+
+def list_freelance_leads(status: str = "all", limit: int = 80) -> list[dict[str, Any]]:
+    where = "WHERE status != 'skipped'" if status == "all" else "WHERE status = ?"
+    params: list[Any] = [limit] if status == "all" else [status, limit]
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT * FROM freelance_leads
+            {where}
+            ORDER BY
+                CASE status
+                    WHEN 'pitch_ready' THEN 1
+                    WHEN 'new' THEN 2
+                    WHEN 'pitched' THEN 3
+                    WHEN 'won' THEN 4
+                    WHEN 'paid' THEN 5
+                    ELSE 6
+                END,
+                fit_score DESC,
+                updated_at DESC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+    return [_row_to_lead(r) for r in rows]
+
+
+def get_freelance_lead(lead_id: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM freelance_leads WHERE id = ?", (lead_id,)).fetchone()
+    return _row_to_lead(row) if row else None
+
+
+def update_freelance_lead(lead_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+    allowed = {
+        "status", "pitch_text", "pitch_subject", "demo_path", "demo_summary",
+        "paid_amount_inr", "budget_text", "estimated_inr", "contact_email", "fit_score",
+    }
+    clean = {k: v for k, v in fields.items() if k in allowed}
+    if not clean:
+        return get_freelance_lead(lead_id)
+    clean["updated_at"] = utc_now()
+    assign = ", ".join(f"{k} = ?" for k in clean.keys())
+    with get_conn() as conn:
+        conn.execute(f"UPDATE freelance_leads SET {assign} WHERE id = ?", list(clean.values()) + [lead_id])
+    return get_freelance_lead(lead_id)
+
+
+# ---------- Engine C: Digital Micro-Products ----------
+
+def upsert_digital_product(prod: dict[str, Any]) -> dict[str, Any]:
+    now = utc_now()
+    with get_conn() as conn:
+        existing = conn.execute("SELECT id FROM digital_products WHERE id = ? OR slug = ?", (prod["id"], prod["slug"])).fetchone()
+        if existing:
+            conn.execute(
+                """
+                UPDATE digital_products
+                SET name = ?, tagline = ?, price_inr = ?, price_usd = ?, category = ?,
+                    product_dir = ?, preview_file = ?, bundle_zip_path = ?,
+                    listing_md_path = ?, launch_md_path = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    prod["name"],
+                    prod.get("tagline", ""),
+                    float(prod.get("price_inr") or 299),
+                    float(prod.get("price_usd") or 9),
+                    prod.get("category", "Micro-Tool"),
+                    prod.get("product_dir", ""),
+                    prod.get("preview_file", ""),
+                    prod.get("bundle_zip_path", ""),
+                    prod.get("listing_md_path", ""),
+                    prod.get("launch_md_path", ""),
+                    now,
+                    existing["id"],
+                ),
+            )
+            row = conn.execute("SELECT * FROM digital_products WHERE id = ?", (existing["id"],)).fetchone()
+            return dict(row)
+        conn.execute(
+            """
+            INSERT INTO digital_products (
+                id, slug, name, tagline, price_inr, price_usd, category, status,
+                product_dir, preview_file, bundle_zip_path, listing_md_path, launch_md_path,
+                store_url, sales_count, revenue_inr, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                prod["id"],
+                prod["slug"],
+                prod["name"],
+                prod.get("tagline", ""),
+                float(prod.get("price_inr") or 299),
+                float(prod.get("price_usd") or 9),
+                prod.get("category", "Micro-Tool"),
+                prod.get("status", "built"),
+                prod.get("product_dir", ""),
+                prod.get("preview_file", ""),
+                prod.get("bundle_zip_path", ""),
+                prod.get("listing_md_path", ""),
+                prod.get("launch_md_path", ""),
+                prod.get("store_url", ""),
+                int(prod.get("sales_count") or 0),
+                float(prod.get("revenue_inr") or 0),
+                now,
+                now,
+            ),
+        )
+        row = conn.execute("SELECT * FROM digital_products WHERE id = ?", (prod["id"],)).fetchone()
+        return dict(row)
+
+
+def list_digital_products(limit: int = 30) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM digital_products ORDER BY updated_at DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_digital_product(product_id: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM digital_products WHERE id = ? OR slug = ?", (product_id, product_id)).fetchone()
+    return dict(row) if row else None
+
+
+def update_digital_product(product_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+    allowed = {"status", "store_url", "sales_count", "revenue_inr", "price_inr", "price_usd", "bundle_zip_path"}
+    clean = {k: v for k, v in fields.items() if k in allowed}
+    if not clean:
+        return get_digital_product(product_id)
+    clean["updated_at"] = utc_now()
+    assign = ", ".join(f"{k} = ?" for k in clean.keys())
+    with get_conn() as conn:
+        conn.execute(f"UPDATE digital_products SET {assign} WHERE id = ?", list(clean.values()) + [product_id])
+    return get_digital_product(product_id)

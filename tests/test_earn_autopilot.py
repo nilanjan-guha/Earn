@@ -785,6 +785,68 @@ def test_multiformat_rescue_parser_and_failed_diagnostics_auto_heal(tmp_path: Pa
     assert int(re_job["resume_priority"]) == 1
 
 
+def test_three_revenue_engines_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test_3engines.db")
+    db.init_db()
+    from app import freelance, main as app_main, products
+
+    # Engine C: IndiaBill Pro v1.0 auto-packaged ZIP, live HTML preview, Gumroad listing, blinking PUBLISH PRODUCT
+    prods = products.ensure_default_products()
+    assert any(p["id"] == "prod_indiabill_pro" for p in prods)
+
+    client = TestClient(app_main.app, raise_server_exceptions=False)
+    r_prev = client.get("/api/products/prod_indiabill_pro/preview")
+    assert r_prev.status_code == 200
+    assert "IndiaBill" in r_prev.text and "upi://pay" in r_prev.text
+
+    r_zip = client.get("/api/products/prod_indiabill_pro/zip")
+    assert r_zip.status_code == 200
+    assert r_zip.content[:2] == b"PK"
+
+    r_list = client.get("/api/products/prod_indiabill_pro/listing")
+    assert r_list.status_code == 200
+    assert "₹299" in r_list.text
+
+    # Engine B: Manual lead -> mocked AI pitch + live working HTML demo -> blinking SEND PITCH -> Sent -> Paid!
+    lead = freelance.add_manual_client_lead(
+        title="Build Python FastAPI invoice scraper",
+        description="Need a Python FastAPI service with React dashboard. Budget ₹15,000.",
+        company="MumbaiTech",
+        contact_email="founder@mumbaitech.example",
+        budget_text="₹15,000",
+    )
+    fake_ai = AsyncMock(
+        side_effect=[
+            {"text": '{"subject": "Prototype for MumbaiTech", "pitch": "Hi — built a quick working FastAPI demo for your scraper.", "demo_summary": "Live FastAPI dashboard preview"}'},
+            {"text": "```html\n<!DOCTYPE html><html><body><h1>Live Demo</h1></body></html>\n```"},
+        ]
+    )
+    with patch("app.freelance.generate_ai_response", new=fake_ai):
+        ready_lead = asyncio.run(freelance.build_pitch_and_demo_for_lead(lead["id"]))
+    assert ready_lead["status"] == "pitch_ready"
+    assert Path(ready_lead["demo_path"]).is_file()
+
+    r_demo = client.get(f"/api/freelance/{lead['id']}/demo")
+    assert r_demo.status_code == 200
+    assert "Live Demo" in r_demo.text
+
+    # Unified /api/state surfaces BOTH blinking SEND PITCH (Engine B) and PUBLISH PRODUCT (Engine C) + Engine A escrow_only_mode
+    r_state = client.get("/api/state")
+    assert r_state.status_code == 200
+    st = r_state.json()
+    assert "escrow_only_mode" in st["scanner"]
+    kinds = {a["kind"] for a in st["needs_your_click"]}
+    assert "SEND PITCH" in kinds
+    assert "PUBLISH PRODUCT" in kinds
+
+    # Recording a verified product sale logs real INR into ledger_entries!
+    r_sale = client.post("/api/products/prod_indiabill_pro/sale", json={"amount_inr": 299, "note": "First Gumroad buyer"})
+    assert r_sale.status_code == 200
+    assert r_sale.json()["product"]["sales_count"] == 1
+    assert db.get_ledger_summary(1000.0)["total_earnings_inr"] == 299.0
+
+
+
 
 
 

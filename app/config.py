@@ -13,6 +13,8 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 ENV_PATH = BASE_DIR / ".env"
 DELIVERABLES_DIR = BASE_DIR / "deliverables"
 DELIVERABLES_DIR.mkdir(parents=True, exist_ok=True)
+PRODUCTS_DIR = BASE_DIR / "products"
+PRODUCTS_DIR.mkdir(parents=True, exist_ok=True)
 AGENTS_DIR = BASE_DIR / "agents"
 AGENTS_DIR.mkdir(parents=True, exist_ok=True)
 
