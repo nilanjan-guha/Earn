@@ -192,10 +192,10 @@
               <label class="form-field"><span>SMTP Host (Sending)</span><input id="out-smtp-host" type="text" class="search-input" placeholder="smtp.gmail.com / smtp.zoho.in" /></label>
               <label class="form-field"><span>SMTP Port</span><input id="out-smtp-port" type="number" class="search-input" value="587" /></label>
               <label class="form-field"><span>IMAP Host (Auto Reply Sync)</span><input id="out-imap-host" type="text" class="search-input" placeholder="imap.gmail.com / imap.zoho.in" /></label>
-              <label class="form-field"><span>Mailbox App Password (Stored locally in .env only)</span><input id="out-smtp-pass" type="password" class="search-input" placeholder="16-char App Password (leave blank to keep saved)" /></label>
+              <label class="form-field"><span>Mailbox App Password (Stored locally in .env only)</span><input id="out-smtp-pass" type="password" autocomplete="new-password" class="search-input" placeholder="16-char App Password (leave blank to keep saved)" /></label>
               <label class="form-field"><span>Daily Auto-Send Cap</span><input id="out-daily-cap" type="number" min="1" max="30" class="search-input" value="5" /></label>
-              <label class="form-field"><span>Free Public Demo Host: Netlify Token (24/7 Read-Only HTTPS)</span><input id="out-netlify-tok" type="password" class="search-input" placeholder="Optional — publishes live anonymous https://*.netlify.app demos" /></label>
-              <label class="form-field"><span>OR Cloudflare Pages Token (Optional)</span><input id="out-cf-tok" type="password" class="search-input" placeholder="Cloudflare API token with Pages:Edit" /></label>
+              <label class="form-field"><span>Free Public Demo Host: Netlify Token (24/7 Read-Only HTTPS)</span><input id="out-netlify-tok" type="password" autocomplete="new-password" class="search-input" placeholder="Optional — publishes live anonymous https://*.netlify.app demos" /></label>
+              <label class="form-field"><span>OR Cloudflare Pages Token (Optional)</span><input id="out-cf-tok" type="password" autocomplete="new-password" class="search-input" placeholder="Cloudflare API token with Pages:Edit" /></label>
               <label class="form-field"><span>Cloudflare Pages Project Name (Optional)</span><input id="out-cf-proj" type="text" class="search-input" placeholder="e.g. devcraft-demos" /></label>
             </div>
             <div class="card-actions">
@@ -362,7 +362,7 @@
           </label>
           <label class="form-field">
             <span>Gumroad Access Token (Optional — or use 1-Click OAuth)</span>
-            <input id="set-gumroad-token" type="password" class="search-input" placeholder="Leave blank if using Connect Gumroad button" />
+            <input id="set-gumroad-token" type="password" autocomplete="new-password" class="search-input" placeholder="Leave blank if using Connect Gumroad button" />
           </label>
           <label class="form-field">
             <span>Skills (comma-separated)</span>

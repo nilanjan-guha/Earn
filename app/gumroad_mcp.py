@@ -44,6 +44,7 @@ _gumroad_cache: dict[str, Any] = {
     "mcp_server_name": "",
     "mcp_tools": [],
     "account": {},
+    "balance": {},
     "products": [],
     "sales": [],
     "payouts": [],
@@ -470,6 +471,7 @@ async def sync_gumroad_store() -> dict[str, Any]:
         srv_name = ""
         tools: list[dict[str, Any]] = []
         account: dict[str, Any] = {}
+        balance: dict[str, Any] = {}
         products_list: list[dict[str, Any]] = []
         sales_list: list[dict[str, Any]] = []
         payouts_list: list[dict[str, Any]] = []
@@ -485,9 +487,10 @@ async def sync_gumroad_store() -> dict[str, Any]:
             except Exception as exc:
                 err_notes.append(f"MCP handshake: {redact_secrets(str(exc)[:140])}")
 
-            # 2. Query live profile / products / sales / payouts via discovered MCP tools first
+            # 2. Query live profile / balance / products / sales / payouts via discovered MCP tools first
             if mcp_ready and tools:
-                t_profile = _find_tool_name(tools, ("get_user", "get_profile", "user_profile", "whoami", "profile"))
+                t_profile = _find_tool_name(tools, ("get_account", "get_user", "get_profile", "user_profile", "whoami", "profile"))
+                t_balance = _find_tool_name(tools, ("get_balance", "balance"))
                 t_prods = _find_tool_name(tools, ("list_products", "get_products", "products"))
                 t_sales = _find_tool_name(tools, ("list_sales", "get_sales", "recent_sales", "sales"))
                 t_payouts = _find_tool_name(tools, ("list_payouts", "get_payouts", "payouts"))
@@ -497,6 +500,13 @@ async def sync_gumroad_store() -> dict[str, Any]:
                         res = await mcp.call_tool(client, t_profile, {})
                         if isinstance(res, dict):
                             account = res.get("user") if isinstance(res.get("user"), dict) else res
+                    except Exception:
+                        pass
+                if t_balance:
+                    try:
+                        res = await mcp.call_tool(client, t_balance, {})
+                        if isinstance(res, dict):
+                            balance = res
                     except Exception:
                         pass
                 if t_prods:
@@ -558,6 +568,7 @@ async def sync_gumroad_store() -> dict[str, Any]:
             "srv_name": srv_name,
             "tools": tools,
             "account": account,
+            "balance": balance,
             "products": products_list,
             "sales": sales_list,
             "payouts": payouts_list,
@@ -587,17 +598,23 @@ async def sync_gumroad_store() -> dict[str, Any]:
 
     clean_products: list[dict[str, Any]] = []
     for p in res["products"][:30]:
-        price_cents = float(p.get("price") or 0)
-        usd_price = round(price_cents / 100.0, 2) if price_cents >= 100 else float(price_cents)
+        raw_cents = p.get("price_cents")
+        if raw_cents is None:
+            raw_cents = p.get("price") or 0
+        price_cents = float(raw_cents or 0)
+        usd_price = round(price_cents / 100.0, 2) if (p.get("price_cents") is not None or price_cents >= 100) else float(price_cents)
+        cur_code = str(p.get("currency") or "usd").upper()
+        sym = "₹" if cur_code == "INR" else "$"
         clean_products.append(
             {
                 "id": str(p.get("id") or ""),
                 "name": str(p.get("name") or "Product")[:100],
-                "published": bool(p.get("published", True)),
-                "price_formatted": str(p.get("formatted_price") or f"${usd_price:.2f}"),
+                "published": bool(p.get("published", False)),
+                "price_formatted": str(p.get("formatted_price") or f"{sym}{usd_price:.2f}"),
                 "sales_count": int(p.get("sales_count") or 0),
                 "sales_usd": round(float(p.get("sales_usd_cents") or 0) / 100.0, 2),
                 "url": str(p.get("short_url") or p.get("url") or ""),
+                "permalink": str(p.get("permalink") or ""),
             }
         )
 
@@ -675,10 +692,19 @@ async def sync_gumroad_store() -> dict[str, Any]:
                     update_digital_product(lp["id"], updates)
 
     acct_raw = res["account"] or {}
+    selling = acct_raw.get("selling_status") if isinstance(acct_raw.get("selling_status"), dict) else {}
     safe_acct = {
         "name": str(acct_raw.get("name") or acct_raw.get("display_name") or "").strip(),
+        "username": str(acct_raw.get("username") or "").strip(),
         "email": str(acct_raw.get("email") or "").strip(),
         "url": str(acct_raw.get("url") or acct_raw.get("profile_url") or "").strip(),
+        "can_publish": bool(selling.get("can_publish", True)),
+    }
+    bal_raw = res.get("balance") or {}
+    safe_bal = {
+        "unpaid_usd": round(float(bal_raw.get("unpaid_balance_cents") or 0) / 100.0, 2),
+        "payouts_status": str(bal_raw.get("payouts_status") or "").strip(),
+        "minimum_payout": str(bal_raw.get("minimum_payout_formatted") or "").strip(),
     }
 
     _gumroad_cache.update(
@@ -687,8 +713,9 @@ async def sync_gumroad_store() -> dict[str, Any]:
             "mcp_url": mcp_url,
             "mcp_ready": res["mcp_ready"],
             "mcp_server_name": res["srv_name"],
-            "mcp_tools": [{"name": t["name"], "description": t["description"]} for t in res["tools"][:25]],
+            "mcp_tools": [{"name": t["name"], "description": t["description"]} for t in res["tools"][:35]],
             "account": safe_acct,
+            "balance": safe_bal,
             "products": clean_products,
             "sales": clean_sales[:20],
             "payouts": clean_payouts,
@@ -777,3 +804,123 @@ async def push_product_draft_via_mcp(product_id: str) -> dict[str, Any]:
         log_event(f"Created Gumroad draft via MCP tool '{create_tool}' for '{prod['name'][:45]}'!", level="success", source="gumroad")
         await sync_gumroad_store()
         return {"created": True, "tool": create_tool, "result": result, "dashboard_url": "https://gumroad.com/products"}
+
+
+async def attach_files_and_publish_via_mcp(product_id: str, gumroad_product_id: str = "") -> dict[str, Any]:
+    """
+    Complete end-to-end Gumroad MCP publishing flow (user-confirmed):
+    1. Finds (or creates) the matching Gumroad draft product.
+    2. Attaches buyer files (`app.html` + `README_BUYER.txt`) via MCP `add_file` (skips already-attached files).
+    3. Polishes summary, tags, and buyer details via MCP `update_product`.
+    4. Calls MCP `publish_product` to make it LIVE & purchasable on Gumroad!
+    5. Syncs live Gumroad state and marks local digital_product PUBLISHED (stops blinking).
+    """
+    from pathlib import Path
+    from app.db import dismiss_human_action
+
+    prod = get_digital_product(product_id)
+    if not prod:
+        raise ValueError("Product not found")
+    cfg = get_runtime_config()
+    token = (cfg.get("gumroad_access_token") or "").strip()
+    mcp_url = cfg.get("gumroad_mcp_url") or DEFAULT_GUMROAD_MCP_URL
+    if not token:
+        raise RuntimeError("Connect Gumroad first (click 'Connect Gumroad ↗').")
+    ok, err = validate_gumroad_mcp_url(mcp_url)
+    if not ok:
+        raise ValueError(err)
+
+    prod_dir = Path(str(prod.get("product_dir") or ""))
+    app_html_path = Path(str(prod.get("preview_file") or (prod_dir / "app.html")))
+    readme_path = prod_dir / "README_BUYER.txt"
+    listing_path = Path(str(prod.get("listing_md_path") or ""))
+    if not app_html_path.is_file():
+        raise RuntimeError("Product app.html is missing locally.")
+
+    mcp = GumroadMCPClient(mcp_url, token)
+    async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+        _srv, tools = await mcp.initialize_and_list_tools(client)
+        gid = (gumroad_product_id or "").strip()
+        if not gid:
+            lp_res = await mcp.call_tool(client, "list_products", {})
+            gprods = _extract_list_from_payload(lp_res, ("products", "items"))
+            low_name = prod["name"].lower()
+            for gp in gprods:
+                gn = str(gp.get("name") or "").lower()
+                if ("indiabill" in low_name and "indiabill" in gn) or (low_name[:18] in gn):
+                    gid = str(gp.get("id") or "")
+                    break
+        if not gid:
+            created = await push_product_draft_via_mcp(product_id)
+            res_obj = created.get("result") if isinstance(created.get("result"), dict) else {}
+            gid = str(res_obj.get("id") or (res_obj.get("product") or {}).get("id") or "")
+            if not gid:
+                lp_res = await mcp.call_tool(client, "list_products", {})
+                gprods = _extract_list_from_payload(lp_res, ("products", "items"))
+                if gprods:
+                    gid = str(gprods[0].get("id") or "")
+        if not gid:
+            raise RuntimeError("Could not find or create matching Gumroad product ID.")
+
+        # Attach clean offline buyer files via add_file (skip duplicates)
+        existing_files_res = await mcp.call_tool(client, "list_files", {"id": gid})
+        existing_names = {str(f.get("name") or "").lower() for f in _extract_list_from_payload(existing_files_res, ("files",))}
+        attached: list[str] = []
+
+        slug_prefix = str(prod.get("slug") or "app").replace("-", "_")
+        files_to_attach = [
+            (f"{slug_prefix}.html", f"{prod['name'].split('—')[0].strip()} (Offline App)", app_html_path.read_text(encoding="utf-8")),
+        ]
+        if readme_path.is_file():
+            files_to_attach.append(("README_Quick_Start.txt", "Quick Start Guide", readme_path.read_text(encoding="utf-8")))
+
+        t_add_file = _find_tool_name(tools, ("add_file",))
+        if t_add_file:
+            for fname, dname, content in files_to_attach:
+                if fname.lower() not in existing_names and dname.lower() not in existing_names:
+                    await mcp.call_tool(
+                        client,
+                        t_add_file,
+                        {"id": gid, "content": content, "filename": fname, "display_name": dname},
+                    )
+                    attached.append(fname)
+
+        # Polish product summary, tags & receipt text via update_product
+        t_upd = _find_tool_name(tools, ("update_product",))
+        if t_upd:
+            desc_txt = listing_path.read_text(encoding="utf-8", errors="ignore")[:2800] if listing_path.is_file() else prod.get("tagline", "")
+            upd_args: dict[str, Any] = {
+                "id": gid,
+                "summary": str(prod.get("tagline") or "100% offline lifetime software tool — zero subscription.")[:180],
+                "description": desc_txt,
+                "tags": ["india", "upi", "gst-invoice", "freelance", "invoice", "qr-code", "offline"],
+                "additional_details": [
+                    {"name": "Format", "value": "Offline Single-File App (HTML)"},
+                    {"name": "License", "value": "Lifetime · Zero Subscription"},
+                    {"name": "Privacy", "value": "100% Local Browser Storage"},
+                ],
+                "custom_receipt_text": "Thank you! Download the HTML file and double-click it in Chrome, Edge, Safari, or mobile browser — works 100% offline.",
+            }
+            try:
+                await mcp.call_tool(client, t_upd, upd_args)
+            except Exception:
+                pass
+
+        # Publish LIVE via publish_product!
+        t_pub = _find_tool_name(tools, ("publish_product",))
+        if not t_pub:
+            raise RuntimeError("Gumroad MCP server did not expose publish_product tool.")
+        pub_res = await mcp.call_tool(client, t_pub, {"id": gid})
+        live_url = ""
+        if isinstance(pub_res, dict):
+            live_url = str(pub_res.get("url") or pub_res.get("short_url") or (pub_res.get("product") or {}).get("url") or "")
+
+    dismiss_human_action(f"prod:{product_id}")
+    update_digital_product(product_id, {"status": "published", **({"store_url": live_url} if live_url else {})})
+    log_event(
+        f"PUBLISHED '{prod['name'][:45]}' LIVE on Gumroad via MCP (attached: {', '.join(attached) or 'existing'}) -> {live_url or 'live'}!",
+        level="success",
+        source="gumroad",
+    )
+    sync_state = await sync_gumroad_store()
+    return {"published": True, "gumroad_id": gid, "live_url": live_url, "attached_files": attached, "gumroad": sync_state}

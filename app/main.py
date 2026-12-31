@@ -104,6 +104,7 @@ from app.freelance import (
     scan_freelance_leads,
 )
 from app.gumroad_mcp import (
+    attach_files_and_publish_via_mcp,
     complete_gumroad_oauth,
     disconnect_gumroad,
     get_cached_gumroad_state,
@@ -2488,6 +2489,16 @@ async def gumroad_draft_product(product_id: str):
         raise HTTPException(status_code=400, detail="Invalid product ID format")
     try:
         return await push_product_draft_via_mcp(product_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
+
+
+@app.post("/api/gumroad/publish/{product_id}")
+async def gumroad_publish_product_now(product_id: str):
+    if not PRODUCT_ID_RE.fullmatch(product_id):
+        raise HTTPException(status_code=400, detail="Invalid product ID format")
+    try:
+        return await attach_files_and_publish_via_mcp(product_id)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
 

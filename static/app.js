@@ -999,11 +999,11 @@ function renderClientGigsTab() {
   if (dashBox) {
     dashBox.innerHTML = `
       <div class="outreach-metrics">
-        <div class="outreach-kpi"><div class="lbl">Mails Sent</div><div class="val">${os.mails_sent || 0} <span style="font-size:11px;color:#94a3b8">(${os.sent_today || 0}/${cfg.outreach_daily_email_cap || 5} today)</span></div></div>
-        <div class="outreach-kpi ${(os.total_replies || 0) > 0 ? "replied" : ""}"><div class="lbl">Replies Received</div><div class="val">${os.total_replies || 0} <span style="font-size:11px;color:#94a3b8">(${os.leads_replied || 0} clients)</span></div></div>
-        <div class="outreach-kpi"><div class="lbl">Read-Only Demos</div><div class="val">${os.demos_built || 0} <span style="font-size:11px;color:#38bdf8">(${os.public_demos_live || 0} public CDN)</span></div></div>
-        <div class="outreach-kpi"><div class="lbl">Separate Mailbox</div><div class="val" style="font-size:12.5px">${cfg.outreach_mailbox_configured ? `<span style="color:#34d399">LIVE ✓</span> ${esc(cfg.outreach_from_email)}` : `<span style="color:#fbbf24">Not Set</span>`}</div></div>
-        <div class="outreach-kpi"><div class="lbl">Anonymous Persona</div><div class="val" style="font-size:12.5px">${esc(cfg.outreach_brand_name || "DevCraft Studio")} · <span style="color:#38bdf8">${esc(cfg.public_demo_provider || "Local Preview")}</span></div></div>
+        <div class="outreach-kpi"><div class="lbl">Mails Sent</div><div class="val">${os.mails_sent || 0} <span class="kpi-note">(${os.sent_today || 0}/${cfg.outreach_daily_email_cap || 5} today)</span></div></div>
+        <div class="outreach-kpi ${(os.total_replies || 0) > 0 ? "replied" : ""}"><div class="lbl">Replies Received</div><div class="val">${os.total_replies || 0} <span class="kpi-note">(${os.leads_replied || 0} clients)</span></div></div>
+        <div class="outreach-kpi"><div class="lbl">Read-Only Demos</div><div class="val">${os.demos_built || 0} <span class="kpi-note-accent">(${os.public_demos_live || 0} public CDN)</span></div></div>
+        <div class="outreach-kpi"><div class="lbl">Separate Mailbox</div><div class="val val-compact">${cfg.outreach_mailbox_configured ? `<span class="val-ok">LIVE ✓</span> ${esc(cfg.outreach_from_email)}` : `<span class="val-warn">Not Set</span>`}</div></div>
+        <div class="outreach-kpi"><div class="lbl">Anonymous Persona</div><div class="val val-compact">${esc(cfg.outreach_brand_name || "DevCraft Studio")} · <span class="kpi-note-accent">${esc(cfg.public_demo_provider || "Local Preview")}</span></div></div>
       </div>
     `;
   }
@@ -1176,7 +1176,11 @@ function renderGumroadMcpPanel() {
   const grSales = Array.isArray(gr.sales) ? gr.sales : [];
   const grPayouts = Array.isArray(gr.payouts) ? gr.payouts : [];
   const acct = gr.account || {};
-  const acctLabel = [acct.name, acct.email].filter(Boolean).join(" · ") || "Connected Store";
+  const bal = gr.balance || {};
+  const acctLabel = [acct.name, acct.username ? `@${acct.username}` : "", acct.email].filter(Boolean).join(" · ") || "Connected Store";
+  const balLine = bal.payouts_status
+    ? `Payouts: <strong>${esc(bal.payouts_status.toUpperCase())}</strong> · Unpaid Balance: <strong>$${Number(bal.unpaid_usd || 0).toFixed(2)}</strong>${bal.minimum_payout ? ` · Min Payout: ${esc(bal.minimum_payout)}` : ""}`
+    : "";
 
   if (!connected) {
     gbox.innerHTML = `
@@ -1227,7 +1231,8 @@ function renderGumroadMcpPanel() {
         </div>
       </div>
       <div class="intel-detail">MCP: <code>${esc(gr.mcp_url)}</code> · Synced: ${esc(gr.last_sync_at || "just now")}</div>
-      ${toolsBadges ? `<div class="badges" style="margin:4px 0">${toolsBadges}</div>` : ""}
+      ${balLine ? `<div class="intel-detail">${balLine}</div>` : ""}
+      ${toolsBadges ? `<div class="badges tools-row">${toolsBadges}</div>` : ""}
       <div class="lesson-line"><strong>Live Gumroad Products (${grProds.length}):</strong>${prodsHtml}</div>
       <div class="lesson-line"><strong>Verified Recent Sales (${grSales.length}):</strong>${salesHtml}</div>
       ${payoutsHtml}
@@ -1292,8 +1297,9 @@ function renderProductsTab() {
               <a class="btn xs" href="/api/products/${esc(p.id)}/zip" target="_blank" rel="noopener noreferrer">Download ZIP</a>
               <button type="button" class="btn xs" data-copy-prod-text="/api/products/${esc(p.id)}/listing" data-copy-lbl="Gumroad Listing">Copy Listing</button>
               <button type="button" class="btn xs" data-copy-prod-text="/api/products/${esc(p.id)}/launch-posts" data-copy-lbl="Launch Posts">Copy Launch Posts</button>
-              ${state?.gumroad?.connected ? `<button type="button" class="btn xs primary" data-gumroad-draft="${esc(p.id)}">Push Draft via MCP</button>` : ""}
-              ${isBuilt ? `<button type="button" class="btn xs btn-blink emerald" data-pub-prod="${esc(p.id)}">Mark Published ✓</button>` : ""}
+              ${state?.gumroad?.connected && isBuilt ? `<button type="button" class="btn xs btn-blink emerald" data-gumroad-publish="${esc(p.id)}">Attach Files &amp; Publish Live via MCP ✓</button>` : ""}
+              ${state?.gumroad?.connected && !isBuilt ? `<button type="button" class="btn xs primary" data-gumroad-draft="${esc(p.id)}">Push New Draft</button>` : ""}
+              ${isBuilt && !state?.gumroad?.connected ? `<button type="button" class="btn xs btn-blink emerald" data-pub-prod="${esc(p.id)}">Mark Published ✓</button>` : ""}
               <button type="button" class="btn xs emerald" data-sale-prod="${esc(p.id)}" data-sale-def="${Math.round(p.price_inr)}">+ Log Sale ₹</button>
             </div>
           </div>
@@ -1310,6 +1316,28 @@ function renderProductsTab() {
         await copyText(await res.text(), btn.dataset.copyLbl || "Copy");
       } catch (err) {
         toast(`Error: ${err.message}`);
+      }
+    });
+  });
+
+  box.querySelectorAll("[data-gumroad-publish]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!confirm("Attach the verified offline buyer files (HTML app + Quick Start Guide) and PUBLISH this product LIVE for sale on Gumroad via MCP?")) return;
+      busyActions++;
+      btn.disabled = true;
+      btn.textContent = "Attaching & Publishing...";
+      toast("Uploading clean buyer files & publishing LIVE on Gumroad via MCP...", 4500);
+      try {
+        const res = await api(`/api/gumroad/publish/${encodeURIComponent(btn.dataset.gumroadPublish || "")}`, { method: "POST" });
+        toast(`LIVE ON GUMROAD! ${res.live_url || "Published"} (attached ${(res.attached_files || []).length} file(s))`, 6500);
+        if (res.live_url) window.open(res.live_url, "_blank", "noopener,noreferrer");
+        await refresh();
+      } catch (err) {
+        toast(`Gumroad publish error: ${err.message}`, 5500);
+        btn.disabled = false;
+        btn.textContent = "Attach Files & Publish Live via MCP ✓";
+      } finally {
+        busyActions = Math.max(0, busyActions - 1);
       }
     });
   });
